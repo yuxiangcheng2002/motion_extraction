@@ -1,0 +1,4 @@
+moviepy==2.2.1
+imageio_ffmpeg>=0.6.0
+numpy>=1.25.0
+pillow>=9.2.0
