@@ -4,7 +4,12 @@ Overlay a delayed, inverted copy of a video on itself and everything that stayed
 
 **[Motion Extraction, by Posy (YouTube, 2024)](https://www.youtube.com/watch?v=NSS6yAMZF78)**
 
-This tool does it from the command line, for videos and for timestamped photo sequences. On photo sequences the delay can be a minute, an hour, a day or a year, which a video cannot give you.
+This tool does it for videos and for timestamped photo sequences. On photo sequences the delay can be a minute, an hour, a day or a year, which a video cannot give you.
+
+There are three ways to use it, all running the same code:
+- **[In the browser](#in-the-browser)**: watch the effect live while you adjust it, then render.
+- **[By asking an agent](#ask-an-agent)**: an MCP server lets Claude, Codex or any MCP client use it as a tool.
+- **[From the command line](#from-the-command-line)**: for scripts and batch work.
 
 ![A synthetic scene: a boat sails right, a ball rises, a window lights up. Panels show now, one second earlier, the signed difference, the absolute difference, the chromatic version and the difference from the first frame.](docs/how-it-works.png)
 
@@ -53,15 +58,81 @@ or from pip, if you have no ffmpeg on the system:
 pip install imageio-ffmpeg
 ```
 
-To install it as a command (`motion_extraction` on your PATH):
+To install it, run this in the repository folder:
 
 ```bash
 pipx install .
 ```
 
-The script also runs directly as `python3 motion_extraction.py`.
+This puts three commands on your PATH:
 
-## Quick start
+| Command | What it starts |
+| --- | --- |
+| `motion_extraction` | the command-line tool |
+| `motion_extraction_web` | the browser UI |
+| `motion_extraction_mcp` | the MCP server |
+
+Without installing, run them from the repository folder as `python3 -m motion_extraction`, `python3 -m motion_extraction.web` and `python3 -m motion_extraction.mcp`.
+
+## In the browser
+
+```bash
+motion_extraction_web
+```
+
+This opens `http://127.0.0.1:8770/` in your browser.
+
+![The web UI: a chromatic preview of a sailing boat on a mid-grey page, with reference, look, range and output settings on the right.](docs/web-ui.jpg)
+
+**Open a source.** Paste a path into the box at the top, or use **Browse…**. Browse lists your folders, videos and folders of photos. At its bottom you can pick an MIT camera and a day.
+
+**Adjust while watching.** The preview is computed in the browser with the same formula as the renderer, at up to 960 px wide. Change the delay, mode or contrast and you see the result at once:
+- **Video**: play it, or scrub and step frame by frame with the arrow keys.
+- **Photo sequences**: step through the photos. Each one is shown against the reference the renderer would use.
+
+Hold **Hold: original**, or press and hold on the picture, to see the source frame. The page itself is the effect's mid grey, so unchanged parts of the picture blend into it and only the change stands out.
+
+**Render.** **Render** writes the full-quality result with the progress shown on the button; click it again to cancel. When it finishes, the saved file is linked for playback. Under **Same thing on the command line** you can copy the equivalent command.
+
+The server only listens on 127.0.0.1. Each start generates a token that every request must carry, so other web pages cannot use it to read your files.
+
+## Ask an agent
+
+`motion_extraction_mcp` is an MCP server, so an agent can use the tool directly. To add it to Claude Code:
+
+```bash
+claude mcp add motion-extraction -- motion_extraction_mcp
+```
+
+To add it to Codex:
+
+```bash
+codex mcp add motion-extraction -- motion_extraction_mcp
+```
+
+For Claude Desktop, add this to `claude_desktop_config.json`, using the full path that `which motion_extraction_mcp` prints:
+
+```json
+{"mcpServers": {"motion-extraction": {"command": "/Users/you/.local/bin/motion_extraction_mcp"}}}
+```
+
+Then ask in plain words, for example:
+
+> Make a motion extraction of ~/Movies/dance.mp4 with rainbow trails, and show me a frame first.
+
+> What changed on the MIT east camera between 12:00 and 13:00 yesterday, compared with an hour earlier? Render it at 1280 wide.
+
+The server offers three tools:
+
+| Tool | Does |
+| --- | --- |
+| `preview_motion_frame` | renders one frame and returns it as an image, so the agent can show you and adjust the delay or contrast |
+| `plan_motion_extraction` | checks a run without rendering: frame count, which photo is each frame's reference, output path |
+| `run_motion_extraction` | renders and returns the summary, including the moments of most change |
+
+All three take the same parameters as the command line. Long renders report progress and can be cancelled. The server needs only the Python standard library besides the tool itself.
+
+## From the command line
 
 ```bash
 motion_extraction dance.mp4
@@ -238,6 +309,11 @@ Errors are a single line on stderr.
 | `-q, --quiet` | | no progress output |
 
 ## How it is built
+
+The repository is one Python package:
+- **`motion_extraction/__init__.py`** holds the core and the command line. `execute()` takes command-line arguments and returns the summary; the web UI and the MCP server both call it, so validation and defaults are the same everywhere.
+- **`web.py`** is the browser UI's server: standard library only, serving `static/`.
+- **`mcp.py`** is the MCP server: standard library only, JSON-RPC over stdio.
 
 - **Decoding**: ffmpeg decodes frames and pipes them to numpy. Each delay has its own decoder, seeked to its offset and read in step with the main one. Memory therefore does not grow with the delay: a 10-minute delay on a 4K video needs no more memory than a one-frame delay (the price is one extra decoder per distinct delay).
 - **Arithmetic**: one function, `extract()`, does the arithmetic for every mode.

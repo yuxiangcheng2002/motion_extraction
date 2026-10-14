@@ -1,0 +1,127 @@
+/* The interface is mid grey, the value the effect gives to everything that did not change, so
+   unchanged parts of the preview dissolve into the page and only change stands out. Raised
+   controls borrow the sign of the effect: a lighter edge above, a darker edge below; pressed, the
+   sign flips. */
+:root {
+  --grey: #808080;      /* unchanged: 128, 128, 128 */
+  --lift: #a3a3a3;      /* got lighter */
+  --sink: #5c5c5c;      /* got darker */
+  --ink: #141414;
+  --field: #8c8c8c;
+  --hot: #f4f4f2;       /* the most changed thing on the page: Render */
+  --r: #ff6b5e; --g: #5fdc8a; --b: #6f9bff;
+  --display: "Futura", "Avenir Next", "Century Gothic", system-ui, sans-serif;
+  --body: -apple-system, "Segoe UI", system-ui, sans-serif;
+  --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color-scheme: light;
+}
+* { box-sizing: border-box; }
+html, body { margin: 0; background: var(--grey); color: var(--ink); font: 13px/1.45 var(--body); }
+button, input, select { font: inherit; color: inherit; }
+.mono { font-family: var(--mono); font-size: 12px; }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px; }
+
+/* Header */
+.bar { display: flex; align-items: center; gap: 24px; padding: 14px 24px; border-bottom: 1px solid var(--sink); box-shadow: 0 1px 0 var(--lift); }
+.mark { margin: 0; font: 600 15px/1 var(--mono); letter-spacing: 0.01em; white-space: nowrap; }
+.ver { font-weight: 400; opacity: 0.6; margin-left: 4px; }
+.source { display: flex; gap: 8px; flex: 1; max-width: 900px; }
+.source input { flex: 1; min-width: 0; }
+
+/* Fields and raised controls */
+input[type=text], input:not([type]), select, input[type=date] {
+  background: var(--field); border: 0; border-radius: 3px; padding: 7px 9px;
+  box-shadow: inset 0 1px 0 var(--sink), inset 0 -1px 0 var(--lift);
+}
+input::placeholder { color: #3d3d3d; }
+.raised, .seg button {
+  background: var(--grey); border: 0; border-radius: 3px; padding: 7px 12px; cursor: pointer;
+  box-shadow: inset 0 1px 0 var(--lift), inset 0 -1px 0 var(--sink), 0 1px 0 rgba(0,0,0,0.12);
+}
+.raised:hover, .seg button:hover { background: #868686; }
+.raised:active, .seg button[aria-checked=true] { box-shadow: inset 0 1px 0 var(--sink), inset 0 -1px 0 var(--lift); background: #7a7a7a; }
+.raised.small { padding: 4px 9px; font-size: 12px; }
+.raised.icon { width: 34px; padding: 6px 0; }
+input[type=range] { accent-color: var(--ink); }
+input[type=checkbox] { accent-color: var(--ink); width: 14px; height: 14px; margin: 0; }
+
+/* Layout */
+.desk { display: grid; grid-template-columns: minmax(0, 1fr) 300px; gap: 28px; padding: 24px; align-items: start; }
+.stage { min-width: 0; }
+
+/* The preview sits straight on the page: same grey, no frame. Crop ticks mark its edges. */
+.well { position: relative; aspect-ratio: 16 / 9; display: grid; place-items: center; }
+#view { width: 100%; height: 100%; object-fit: contain; display: block; image-rendering: auto; }
+.tick { position: absolute; width: 14px; height: 14px; border-color: var(--ink); border-style: solid; border-width: 0; opacity: 0.55; pointer-events: none; }
+.tick.tl { top: -8px; left: -8px; border-top-width: 1px; border-left-width: 1px; }
+.tick.tr { top: -8px; right: -8px; border-top-width: 1px; border-right-width: 1px; }
+.tick.bl { bottom: -8px; left: -8px; border-bottom-width: 1px; border-left-width: 1px; }
+.tick.br { bottom: -8px; right: -8px; border-bottom-width: 1px; border-right-width: 1px; }
+.empty { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; gap: 4px; padding: 24px; }
+.empty p { margin: 0; max-width: 34em; }
+.emptyLead { font: 500 clamp(28px, 4.6vw, 54px)/1.05 var(--display); letter-spacing: -0.01em; margin-bottom: 14px !important;
+  color: var(--grey); text-shadow: 0 -1px 0 var(--lift), 0 1px 0 var(--sink); }
+.empty button { justify-self: center; margin-top: 16px; }
+.has-source .empty { display: none; }
+
+.transport { display: flex; align-items: center; gap: 12px; margin-top: 18px; }
+.transport input[type=range] { flex: 1; }
+#clock { min-width: 9ch; text-align: right; }
+.note { min-height: 1.45em; margin: 10px 0 0; color: #262626; }
+.note.error { color: #4a0d06; font-weight: 600; }
+
+/* Settings column */
+.controls { display: grid; gap: 22px; }
+.group { display: grid; gap: 9px; padding-top: 12px; border-top: 1px solid var(--sink); box-shadow: inset 0 1px 0 var(--lift); }
+.group h2 { margin: 0 0 2px; font: 500 11px/1 var(--display); letter-spacing: 0.14em; text-transform: uppercase; }
+.seg { display: flex; }
+.seg button { flex: 1; border-radius: 0; padding: 6px 4px; font-size: 12px; }
+.seg button:first-child { border-radius: 3px 0 0 3px; }
+.seg button:last-child { border-radius: 0 3px 3px 0; }
+.row { display: grid; grid-template-columns: 74px minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.row.stack { grid-template-columns: 1fr; gap: 4px; }
+.row output { min-width: 4ch; text-align: right; }
+.check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.hint { margin: 0; font-size: 12px; color: #2a2a2a; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chips button { font-size: 12px; padding: 3px 8px; }
+.ch { font: 600 12px var(--mono); }
+.ch.r { color: var(--r); text-shadow: 0 1px 0 var(--sink); }
+.ch.g { color: var(--g); text-shadow: 0 1px 0 var(--sink); }
+.ch.b { color: var(--b); text-shadow: 0 1px 0 var(--sink); }
+[hidden] { display: none !important; }
+
+/* Render: the one bright thing on the page. Progress runs along its bottom edge in ink. */
+.render { position: relative; overflow: hidden; margin-top: 6px; padding: 12px 11px 13px; border: 0; border-radius: 3px; cursor: pointer;
+  background: var(--hot); color: var(--ink); font: 500 14px/1 var(--display); letter-spacing: 0.04em;
+  box-shadow: 0 1px 0 var(--sink), 0 0 0 1px rgba(0,0,0,0.08); }
+.render:hover:not(:disabled) { background: #ffffff; }
+.render:disabled { background: #9a9a9a; cursor: default; color: #3a3a3a; }
+.fill { position: absolute; left: 0; bottom: 0; height: 4px; width: 0; background: var(--ink); transition: width 0.2s linear; }
+.result { margin: 0; font-size: 12px; word-break: break-all; }
+.result a { color: var(--ink); }
+.command summary { cursor: pointer; font-size: 12px; }
+.command pre { white-space: pre-wrap; word-break: break-all; background: var(--field); padding: 8px; border-radius: 3px; margin: 8px 0; box-shadow: inset 0 1px 0 var(--sink); }
+
+/* File browser */
+.browser { width: min(720px, 94vw); max-height: 82vh; padding: 0; border: 0; border-radius: 4px; background: var(--grey); color: var(--ink);
+  box-shadow: inset 0 1px 0 var(--lift), 0 24px 60px rgba(0,0,0,0.45); display: none; }
+.browser[open] { display: grid; grid-template-rows: auto auto minmax(0, 1fr) auto; }
+.browser::backdrop { background: rgba(60,60,60,0.55); }
+.browserHead { display: flex; justify-content: space-between; gap: 12px; align-items: center; padding: 12px 14px; border-bottom: 1px solid var(--sink); }
+#browserPath { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.browserTabs { display: flex; gap: 6px; padding: 10px 14px; }
+.browserList { list-style: none; margin: 0; padding: 0 6px; overflow: auto; min-height: 160px; }
+.browserList button { width: 100%; display: grid; grid-template-columns: 22px 1fr auto; gap: 8px; text-align: left; padding: 7px 8px; border: 0; background: none; cursor: pointer; border-radius: 3px; }
+.browserList button:hover, .browserList button:focus-visible { background: #8a8a8a; }
+.browserList .kind { font-family: var(--mono); opacity: 0.7; }
+.browserList .meta { font-size: 12px; opacity: 0.75; }
+.mit { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 12px 14px; border-top: 1px solid var(--sink); box-shadow: inset 0 1px 0 var(--lift); }
+.mit span { font: 500 11px/1 var(--display); letter-spacing: 0.12em; text-transform: uppercase; margin-right: auto; }
+
+@media (max-width: 860px) {
+  .desk { grid-template-columns: 1fr; padding: 16px; }
+  .bar { flex-wrap: wrap; padding: 12px 16px; gap: 10px; }
+  .source { flex-basis: 100%; }
+}
+@media (prefers-reduced-motion: reduce) { .fill { transition: none; } }

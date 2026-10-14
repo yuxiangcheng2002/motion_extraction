@@ -1,0 +1,134 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="token" content="{{TOKEN}}">
+<title>motion_extraction</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="bar">
+  <h1 class="mark">motion_extraction <span class="ver">{{VERSION}}</span></h1>
+  <form id="sourceForm" class="source" autocomplete="off">
+    <input id="source" type="text" spellcheck="false" placeholder="Video, folder of photos, or mit:E:2026-10-13" aria-label="Source">
+    <button type="button" id="browseButton" class="raised">Browse…</button>
+    <button type="submit" class="raised">Open</button>
+  </form>
+</header>
+
+<main class="desk">
+  <section class="stage" aria-label="Preview">
+    <div id="well" class="well">
+      <canvas id="view" width="960" height="540" aria-label="Preview of the effect"></canvas>
+      <div id="empty" class="empty">
+        <p class="emptyLead">Grey is what stayed the same.</p>
+        <p>Open a video, a folder of timestamped photos, or an MIT camera day to see what changed.</p>
+        <button type="button" id="emptyBrowse" class="raised">Browse…</button>
+      </div>
+      <span class="tick tl"></span><span class="tick tr"></span><span class="tick bl"></span><span class="tick br"></span>
+    </div>
+    <div class="transport" id="transport" hidden>
+      <button type="button" id="play" class="raised icon" aria-label="Play">▶</button>
+      <input id="scrub" type="range" min="0" max="1000" value="0" step="1" aria-label="Position">
+      <span id="clock" class="mono">0:00.00</span>
+      <button type="button" id="compare" class="raised" title="Hold to see the original">Hold: original</button>
+    </div>
+    <p id="note" class="note" aria-live="polite"></p>
+  </section>
+
+  <aside class="controls" aria-label="Settings">
+    <section class="group">
+      <h2>Reference</h2>
+      <div class="seg" role="radiogroup" aria-label="Reference">
+        <button type="button" role="radio" data-ref="delay" aria-checked="true">Delay</button>
+        <button type="button" role="radio" data-ref="delays" aria-checked="false">Per channel</button>
+        <button type="button" role="radio" data-ref="fixed" aria-checked="false">Fixed frame</button>
+      </div>
+      <div data-show="delay">
+        <label class="row"><span>Delay</span><input id="delay" class="mono" value="1s" spellcheck="false"></label>
+        <input id="delaySlider" type="range" min="0" max="1000" value="500" aria-label="Delay">
+        <div id="delayChips" class="chips"></div>
+      </div>
+      <div data-show="delays" hidden>
+        <label class="row"><span class="ch r">R</span><input id="delayR" class="mono" value="0.2s" spellcheck="false"></label>
+        <label class="row"><span class="ch g">G</span><input id="delayG" class="mono" value="0.5s" spellcheck="false"></label>
+        <label class="row"><span class="ch b">B</span><input id="delayB" class="mono" value="1s" spellcheck="false"></label>
+      </div>
+      <div data-show="fixed" hidden>
+        <label class="row"><span>Frame</span><input id="fixed" class="mono" value="0" spellcheck="false"></label>
+        <button type="button" id="fixHere" class="raised small">Use the frame shown</button>
+      </div>
+      <p class="hint" id="delayHint">Units: f (frames or photos), s, m, h, d, w, y.</p>
+    </section>
+
+    <section class="group">
+      <h2>Look</h2>
+      <div class="seg" role="radiogroup" aria-label="Mode">
+        <button type="button" role="radio" data-mode="signed" aria-checked="true">Signed</button>
+        <button type="button" role="radio" data-mode="abs" aria-checked="false">Absolute</button>
+      </div>
+      <label class="row"><span>Contrast</span><input id="contrast" type="range" min="0" max="1000" value="500"><output id="contrastOut" class="mono">0.50</output></label>
+      <label class="check"><input id="normalize" type="checkbox"> Match exposure</label>
+      <label class="check"><input id="align" type="checkbox"> Align camera shift</label>
+    </section>
+
+    <section class="group" id="rangeGroup" hidden>
+      <h2>Range</h2>
+      <div data-kind="video">
+        <label class="row"><span>Start</span><input id="start" class="mono" placeholder="0s" spellcheck="false"></label>
+        <label class="row"><span>Length</span><input id="duration" class="mono" placeholder="all" spellcheck="false"></label>
+        <label class="check"><input id="audio" type="checkbox" checked> Keep audio</label>
+      </div>
+      <div data-kind="images">
+        <label class="row"><span>From</span><input id="from" class="mono" placeholder="first" spellcheck="false"></label>
+        <label class="row"><span>To</span><input id="to" class="mono" placeholder="last" spellcheck="false"></label>
+        <label class="row"><span>Frame rate</span><input id="fps" class="mono" value="24" spellcheck="false"></label>
+        <label class="check"><input id="keepMissing" type="checkbox"> Keep frames without a reference</label>
+      </div>
+    </section>
+
+    <section class="group">
+      <h2>Output</h2>
+      <label class="row stack"><span>Save as</span><input id="out" class="mono" spellcheck="false" placeholder="Opens next to the source"></label>
+      <label class="row"><span>Width</span>
+        <select id="width"><option value="">Original</option><option>3840</option><option>1920</option><option>1280</option><option>960</option></select>
+      </label>
+      <label class="row"><span>Quality</span>
+        <select id="crf"><option value="14">Very high</option><option value="18" selected>High</option><option value="23">Medium</option><option value="28">Small file</option></select>
+      </label>
+      <button type="button" id="render" class="render" disabled><span id="renderLabel">Render</span><span id="renderFill" class="fill"></span></button>
+      <p id="result" class="result" aria-live="polite"></p>
+      <details class="command">
+        <summary>Same thing on the command line</summary>
+        <pre id="command" class="mono"></pre>
+        <button type="button" id="copyCommand" class="raised small">Copy command</button>
+      </details>
+    </section>
+  </aside>
+</main>
+
+<dialog id="browser" class="browser">
+  <form method="dialog" class="browserHead">
+    <span id="browserPath" class="mono"></span>
+    <button class="raised small" value="close" aria-label="Close">Close</button>
+  </form>
+  <div class="browserTabs">
+    <button type="button" id="upButton" class="raised small">Up</button>
+    <button type="button" id="homeButton" class="raised small">Home</button>
+    <button type="button" id="useFolder" class="raised small" hidden>Open this folder</button>
+  </div>
+  <ul id="browserList" class="browserList"></ul>
+  <div class="mit">
+    <span>MIT Sailing Pavilion camera</span>
+    <select id="mitCamera"><option value="E">East</option><option value="SE">Southeast</option><option value="SW">Southwest</option><option value="W">West</option></select>
+    <input id="mitDate" type="date" min="2025-04-30">
+    <button type="button" id="mitOpen" class="raised small">Open day</button>
+  </div>
+</dialog>
+
+<video id="video" playsinline muted preload="auto" hidden></video>
+<video id="refVideo" playsinline muted preload="auto" hidden></video>
+<script type="module" src="/static/app.js"></script>
+</body>
+</html>
