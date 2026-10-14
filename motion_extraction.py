@@ -1,718 +1,887 @@
-"""
-Motion Extraction
-Creates a delayed, inverted, semi-transparent overlay of a video on itself
-to extract and visualize motion over time
-"""
+#!/usr/bin/env python3
+"""Motion extraction for videos and image sequences, after Posy (Michiel de Boer, 2024).
 
-from moviepy import VideoFileClip, CompositeVideoClip, vfx, ImageClip
+Posy overlays a delayed, inverted copy of footage on itself at 50% opacity. Whatever stayed the
+same cancels to mid grey; only change remains. That overlay is a signed difference,
+
+    out = 0.5 + contrast * (now - then),          contrast 0.5 = Posy's 50% overlay
+
+and the delay selects which changes appear: short delays show fast motion, long ones slow change.
+Every variant is the same operation with a different reference:
+
+    --delay D            one delay for all channels (Posy's standard effect)
+    --delays R,G,B       one delay per colour channel (Posy's chromatic effect)
+    --fixed WHEN         one fixed reference frame (everything that changed since then)
+    --mode abs           |now - then| on black instead of signed on grey (loses lighter/darker)
+
+Delays: 12f (frames), 500ms, 1s, 2m, 1h, 1d, 1w, 1y. Image sequences use timestamps from file
+names or EXIF, so a delay can be an hour, a day or a year of a timelapse. Optional per-frame
+exposure normalisation and shift alignment keep long delays from showing exposure or camera drift.
+
+Input: a video file, a directory or glob of images, or mit:CAMERA:YYYY-MM-DD (the MIT Sailing
+Pavilion cameras, one photo a minute since 2025-04-30, fetched and cached on demand).
+Output: a video (default) or, when -o names a directory, numbered PNG frames. A JSON summary goes to
+stdout; progress and errors go to stderr. Nothing is asked interactively.
+"""
+from __future__ import annotations
+
+import argparse
+import concurrent.futures
+import datetime as dt
+import glob
+import json
 import os
+import re
+import shutil
+import subprocess
 import sys
+import time
+import urllib.parse
+import urllib.request
+from collections import OrderedDict
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
 import numpy as np
 
+__version__ = '2.0.0'
+IMAGE_SUFFIXES = {'.jpg', '.jpeg', '.png', '.tif', '.tiff', '.bmp', '.webp'}
+DEFAULT_CONTRAST = {'signed': 0.5, 'abs': 3.0}
 
-def process_video_with_delay(input_path, output_path, time_delay=1.0, opacity=0.5, scale_factor=1.0, trim_edges=False):
+
+class UsageError(Exception):
+    """Bad arguments or input; exit status 2."""
+
+
+# ---- core -------------------------------------------------------------------------------------------
+
+def luma(rgb: np.ndarray) -> np.ndarray:
+    return rgb[..., 0] * 0.2126 + rgb[..., 1] * 0.7152 + rgb[..., 2] * 0.0722
+
+
+def _block_mean(img: np.ndarray, factor: int) -> np.ndarray:
+    if factor <= 1:
+        return img
+    h, w = img.shape[0] // factor * factor, img.shape[1] // factor * factor
+    return img[:h, :w].reshape(h // factor, factor, w // factor, factor).mean(axis=(1, 3))
+
+
+def align(frame: np.ndarray, ref: np.ndarray, radius: int = 4, work_width: int = 512) -> Tuple[int, int, float]:
+    """Integer shift (dx, dy) in full-resolution pixels that lines `ref` up with `frame`, i.e. the
+    reference is sampled at (x + dx, y + dy), and the normalised edge correlation at that shift.
+
+    Correlates horizontal-gradient magnitudes (edges, so exposure does not matter) on a block-mean
+    reduced copy about `work_width` wide, +/- `radius` reduced pixels. A camera that was re-aimed or
+    zoomed cannot be fixed by a shift; its match stays low (about 0.35 vs 0.9 for a still camera).
     """
-    Process a video by overlaying a delayed, inverted copy on top of itself
-
-    Args:
-        input_path (str): Path to the input video
-        output_path (str): Path for the output video
-        time_delay (float): Time delay in seconds for the overlay (default: 1.0)
-        opacity (float): Opacity of overlay (0.0 to 1.0, default: 0.5)
-        scale_factor (float): Scale down factor for faster processing (0.5 = half size, 1.0 = original)
-        trim_edges (bool): Trim start and end by time_delay to keep only overlapping section (default: False)
-    """
-    print(f"📂 Loading video: {os.path.basename(input_path)}")
-    original = VideoFileClip(input_path)
-
-    # Optionally resize for faster processing
-    if scale_factor < 1.0:
-        print(f"📐 Resizing to {int(scale_factor*100)}% of original size...")
-        original = original.resize(scale_factor)
-
-    print("🎨 Creating inverted copy...")
-    # Create a copy of the video
-    overlay = VideoFileClip(input_path)
-
-    # Remove audio from overlay to prevent audio doubling
-    overlay = overlay.without_audio()
-
-    if scale_factor < 1.0:
-        overlay = overlay.resize(scale_factor)
-
-    # Apply invert colors effect
-    print("🔄 Inverting colors...")
-    overlay = overlay.with_effects([vfx.InvertColors()])
-
-    # Set opacity
-    print(f"💧 Setting opacity to {int(opacity*100)}%")
-    overlay = overlay.with_opacity(opacity)
-
-    # Apply time delay by setting start time
-    print(f"⏰ Applying time delay of {time_delay} seconds...")
-    overlay = overlay.with_start(time_delay)
-
-    # Position the overlay (center by default)
-    overlay = overlay.with_position(("center", "center"))
-
-    # Composite the videos
-    # The final duration will be original duration + time_delay
-    print("🎬 Compositing videos...")
-    final = CompositeVideoClip([original, overlay])
-
-    # Optionally trim edges to keep only overlapping section
-    if trim_edges:
-        print(f"✂️  Trimming {time_delay}s from start and end...")
-        # Trim from start (time_delay) to end minus time_delay
-        # This keeps only the section where both original and overlay are active
-        final = final.subclipped(time_delay, final.duration - time_delay)
-        print(f"✓ Output duration: {final.duration:.2f} seconds")
-
-    # Write output with maximum speed optimizations
-    print()
-    print("─" * 62)
-    print()
-    print(f"💾 Writing output to: {os.path.basename(output_path)}")
-    print("⏳ This may take a while for long videos...")
-    print()
-
-    # Optimize encoding settings
-    import platform
-    if platform.system() == "Darwin":  # macOS
-        # Try hardware acceleration first with VideoToolbox
-        try:
-            print("🚀 Using hardware acceleration (VideoToolbox)...")
-            final.write_videofile(
-                output_path,
-                codec='h264_videotoolbox',  # Mac hardware encoder
-                audio_codec='aac',
-                fps=24,
-                bitrate='2000k',
-                audio_bitrate='128k'
-            )
-        except Exception as e:
-            # Fallback to software encoding if hardware fails
-            print("⚠️  Hardware acceleration unavailable")
-            print("🔧 Using optimized software encoding...")
-            final.write_videofile(
-                output_path,
-                codec='libx264',
-                audio_codec='aac',
-                threads=8,
-                preset='ultrafast',
-                fps=24,
-                bitrate='2000k',
-                audio_bitrate='128k'
-            )
-    else:
-        # For non-Mac systems - use optimized software encoding
-        print("🔧 Using optimized software encoding...")
-        final.write_videofile(
-            output_path,
-            codec='libx264',
-            audio_codec='aac',
-            threads=8,
-            preset='ultrafast',
-            fps=24,
-            bitrate='2000k',
-            audio_bitrate='128k'
-        )
-
-    # Clean up
-    original.close()
-    overlay.close()
-    final.close()
-
-    print()
-    print("═" * 62)
-    print()
-    print("✅ PROCESSING COMPLETE!")
-    print()
-    print(f"📁 Output saved: {os.path.basename(output_path)}")
-    print(f"📍 Location: {os.path.dirname(output_path)}")
-    print()
-    print("═" * 62)
-    print()
-
-
-def process_chromatic_mode(input_path, output_path, red_delay=0.5, green_delay=1.0, blue_delay=1.5, opacity=0.5, scale_factor=1.0, trim_edges=False):
-    """
-    Process video with chromatic aberration effect - RGB channels delayed separately
-
-    Args:
-        input_path (str): Path to the input video
-        output_path (str): Path for the output video
-        red_delay (float): Time delay for red channel in seconds
-        green_delay (float): Time delay for green channel in seconds
-        blue_delay (float): Time delay for blue channel in seconds
-        opacity (float): Opacity of overlay (0.0 to 1.0, default: 0.5)
-        scale_factor (float): Scale down factor for faster processing
-        trim_edges (bool): Trim edges to keep only overlapping section
-    """
-    print(f"📂 Loading video: {os.path.basename(input_path)}")
-    original = VideoFileClip(input_path)
-
-    if scale_factor < 1.0:
-        print(f"📐 Resizing to {int(scale_factor*100)}% of original size...")
-        original = original.resize(scale_factor)
-
-    print("🌈 Creating chromatic motion effect...")
-    print(f"  Red delay: {red_delay}s | Green: {green_delay}s | Blue: {blue_delay}s")
-
-    # Create a single chromatic overlay with per-channel delays
-    print("  🔴🟢🔵 Applying per-channel time delays...")
-
-    # Create custom frame function that combines RGB channels with different delays
-    def make_chromatic_frame(get_frame, t):
-        """Create frame with RGB channels from different time points"""
-        # Get original frame at current time
-        original_frame = get_frame(t)
-
-        # Calculate delayed times for each channel
-        t_red = max(0, t - red_delay)
-        t_green = max(0, t - green_delay)
-        t_blue = max(0, t - blue_delay)
-
-        # Get inverted frames at delayed times
-        try:
-            red_frame = 255 - get_frame(t_red)
-            green_frame = 255 - get_frame(t_green)
-            blue_frame = 255 - get_frame(t_blue)
-        except:
-            # If we're beyond video duration, use black
-            red_frame = np.zeros_like(original_frame)
-            green_frame = np.zeros_like(original_frame)
-            blue_frame = np.zeros_like(original_frame)
-
-        # Combine channels: take R from red_frame, G from green_frame, B from blue_frame
-        chromatic_frame = np.zeros_like(original_frame)
-        chromatic_frame[:, :, 0] = red_frame[:, :, 0]      # Red channel
-        chromatic_frame[:, :, 1] = green_frame[:, :, 1]    # Green channel
-        chromatic_frame[:, :, 2] = blue_frame[:, :, 2]     # Blue channel
-
-        # Blend with original using opacity
-        result = (original_frame * (1 - opacity) + chromatic_frame * opacity).astype(np.uint8)
-        return result
-
-    # Apply the chromatic transformation using transform
-    final = original.transform(make_chromatic_frame)
-
-    # Trim edges if requested
-    if trim_edges:
-        max_delay = max(red_delay, green_delay, blue_delay)
-        print(f"✂️  Trimming {max_delay}s from start and end...")
-        final = final.subclipped(max_delay, final.duration - max_delay)
-        print(f"✓ Output duration: {final.duration:.2f} seconds")
-
-    # Write output
-    write_output(final, output_path)
-
-    # Clean up
-    original.close()
-    final.close()
-
-    print_completion(output_path)
-
-
-def process_fixed_frame_mode(input_path, output_path, reference_time=0.0, opacity=0.5, scale_factor=1.0):
-    """
-    Process video by comparing all frames to one fixed reference frame
-
-    Args:
-        input_path (str): Path to the input video
-        output_path (str): Path for the output video
-        reference_time (float): Time of the reference frame in seconds
-        opacity (float): Opacity of overlay (0.0 to 1.0, default: 0.5)
-        scale_factor (float): Scale down factor for faster processing
-    """
-    print(f"📂 Loading video: {os.path.basename(input_path)}")
-    original = VideoFileClip(input_path)
-
-    if scale_factor < 1.0:
-        print(f"📐 Resizing to {int(scale_factor*100)}% of original size...")
-        original = original.resize(scale_factor)
-
-    print(f"📍 Creating fixed frame comparison (reference: {reference_time}s)...")
-
-    # Get the reference frame
-    print(f"  Extracting reference frame at {reference_time}s...")
-    reference_frame = original.get_frame(reference_time)
-
-    # Invert the reference frame
-    reference_frame_inverted = 255 - reference_frame
-
-    # Create an ImageClip from the inverted reference frame
-    reference_clip = ImageClip(reference_frame_inverted)
-    reference_clip = reference_clip.with_duration(original.duration)
-    reference_clip = reference_clip.with_opacity(opacity)
-    reference_clip = reference_clip.with_position(("center", "center"))
-
-    print("🎬 Compositing with fixed reference frame...")
-    final = CompositeVideoClip([original, reference_clip])
-
-    # Write output
-    write_output(final, output_path)
-
-    # Clean up
-    original.close()
-    reference_clip.close()
-    final.close()
-
-    print_completion(output_path)
-
-
-def write_output(final, output_path):
-    """Helper function to write video output with optimizations"""
-    print()
-    print("─" * 62)
-    print()
-    print(f"💾 Writing output to: {os.path.basename(output_path)}")
-    print("⏳ This may take a while for long videos...")
-    print()
-
-    import platform
-    if platform.system() == "Darwin":  # macOS
-        try:
-            print("🚀 Using hardware acceleration (VideoToolbox)...")
-            final.write_videofile(
-                output_path,
-                codec='h264_videotoolbox',
-                audio_codec='aac',
-                fps=24,
-                bitrate='2000k',
-                audio_bitrate='128k'
-            )
-        except Exception as e:
-            print("⚠️  Hardware acceleration unavailable")
-            print("🔧 Using optimized software encoding...")
-            final.write_videofile(
-                output_path,
-                codec='libx264',
-                audio_codec='aac',
-                threads=8,
-                preset='ultrafast',
-                fps=24,
-                bitrate='2000k',
-                audio_bitrate='128k'
-            )
-    else:
-        print("🔧 Using optimized software encoding...")
-        final.write_videofile(
-            output_path,
-            codec='libx264',
-            audio_codec='aac',
-            threads=8,
-            preset='ultrafast',
-            fps=24,
-            bitrate='2000k',
-            audio_bitrate='128k'
-        )
-
-
-def process_frame_difference_mode(input_path, output_path, time_delay=1.0, scale_factor=1.0, trim_edges=False):
-    """
-    Process video using frame subtraction to show pure motion differences
-
-    Args:
-        input_path (str): Path to the input video
-        output_path (str): Path for the output video
-        time_delay (float): Time delay in seconds for frame comparison
-        scale_factor (float): Scale down factor for faster processing
-        trim_edges (bool): Trim edges to keep only overlapping section
-    """
-    print(f"📂 Loading video: {os.path.basename(input_path)}")
-    original = VideoFileClip(input_path)
-
-    if scale_factor < 1.0:
-        print(f"📐 Resizing to {int(scale_factor*100)}% of original size...")
-        original = original.resize(scale_factor)
-
-    print(f"➖ Creating frame difference effect (delay: {time_delay}s)...")
-    print("  Subtracting delayed frames to isolate motion...")
-
-    # Create custom frame function that subtracts delayed frames
-    def make_difference_frame(get_frame, t):
-        """Subtract delayed frame from current frame to show motion"""
-        # Get current frame
-        current_frame = get_frame(t)
-
-        # Get delayed frame
-        t_delayed = max(0, t - time_delay)
-        try:
-            delayed_frame = get_frame(t_delayed)
-        except:
-            # If beyond duration, use black
-            delayed_frame = np.zeros_like(current_frame)
-
-        # Subtract frames - motion appears as differences
-        # Using absolute difference to show motion regardless of direction
-        difference = np.abs(current_frame.astype(np.int16) - delayed_frame.astype(np.int16)).astype(np.uint8)
-
-        # Amplify the differences for better visibility
-        # Multiply by a factor to make subtle movements more visible
-        amplified = np.clip(difference * 3, 0, 255).astype(np.uint8)
-
-        return amplified
-
-    # Apply the frame difference transformation
-    final = original.transform(make_difference_frame)
-
-    # Trim edges if requested
-    if trim_edges:
-        print(f"✂️  Trimming {time_delay}s from start and end...")
-        final = final.subclipped(time_delay, final.duration - time_delay)
-        print(f"✓ Output duration: {final.duration:.2f} seconds")
-
-    # Write output
-    write_output(final, output_path)
-
-    # Clean up
-    original.close()
-    final.close()
-
-    print_completion(output_path)
-
-
-def print_completion(output_path):
-    """Helper function to print completion message"""
-    print()
-    print("═" * 62)
-    print()
-    print("✅ PROCESSING COMPLETE!")
-    print()
-    print(f"📁 Output saved: {os.path.basename(output_path)}")
-    print(f"📍 Location: {os.path.dirname(output_path)}")
-    print()
-    print("═" * 62)
-    print()
-
-
-if __name__ == "__main__":
+    factor = max(1, frame.shape[1] // work_width)
+    a = _block_mean(luma(frame.astype(np.float32)), factor)
+    b = _block_mean(luma(ref.astype(np.float32)), factor)
+    ga, gb = np.abs(np.diff(a, axis=1)), np.abs(np.diff(b, axis=1))
+    m = radius + 1
+    core = ga[m:-m, m:-m]
+    h, w = core.shape
+    best, shift, match = -1.0, (0, 0), 0.0
+    na = float((core * core).sum())
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            other = gb[m + dy:m + dy + h, m + dx:m + dx + w]
+            s = float((core * other).sum())
+            score = s * (0.995 if (dx or dy) else 1.0)  # prefer no shift unless clearly better
+            if score > best:
+                best, shift = score, (dx, dy)
+                match = s / (np.sqrt(na * float((other * other).sum())) or 1.0)
+    return shift[0] * factor, shift[1] * factor, match
+
+
+def shifted(img: np.ndarray, dx: int, dy: int) -> np.ndarray:
+    """img sampled at (x + dx, y + dy), edges repeated."""
+    if not dx and not dy:
+        return img
+    h, w = img.shape[:2]
+    return img[np.clip(np.arange(h) + dy, 0, h - 1)][:, np.clip(np.arange(w) + dx, 0, w - 1)]
+
+
+@dataclass
+class Prepared:
+    """A reference made ready for one frame: aligned, with per-channel exposure gains."""
+    pixels: np.ndarray
+    gain: np.ndarray
+    shift: Tuple[int, int] = (0, 0)
+    match: Optional[float] = None
+
+
+def prepare(frame: np.ndarray, ref: np.ndarray, do_align: bool, normalize: bool) -> Prepared:
+    dx = dy = 0
+    match = None
+    if do_align:
+        dx, dy, match = align(frame, ref)
+        ref = shifted(ref, dx, dy)
+    gain = np.ones(3, np.float32)
+    if normalize:
+        fm = frame.reshape(-1, 3).mean(axis=0)
+        rm = np.maximum(ref.reshape(-1, 3).mean(axis=0), 1.0)
+        gain = np.clip(fm / rm, 0.5, 2.0).astype(np.float32)
+    return Prepared(ref, gain, (dx, dy), match)
+
+
+def extract(frame: np.ndarray, refs: Sequence[Optional[Prepared]], mode: str = 'signed', contrast: float = 0.5) -> Tuple[np.ndarray, float]:
+    """The one operation. frame: HxWx3 uint8. refs: one Prepared per channel (R, G, B); the same
+    object three times for a single delay. A missing reference (None) leaves its channel at the
+    neutral value (mid grey for signed, black for abs). Returns the image and the mean absolute
+    change (0-1) over the channels that had a reference."""
+    out = np.empty(frame.shape, np.float32)
+    x = frame.astype(np.float32)
+    change, counted = 0.0, 0
+    for c in range(3):
+        ref = refs[c]
+        if ref is None:
+            out[..., c] = 128.0 if mode == 'signed' else 0.0
+            continue
+        d = x[..., c] - ref.gain[c] * ref.pixels[..., c].astype(np.float32)
+        change += float(np.abs(d).mean()) / 255.0
+        counted += 1
+        out[..., c] = (128.0 + contrast * d) if mode == 'signed' else contrast * np.abs(d)
+    return np.clip(out, 0, 255).astype(np.uint8), (change / counted if counted else 0.0)
+
+
+# ---- delays and times ---------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Delay:
+    text: str
+    frames: Optional[int] = None      # set for 'f'
+    seconds: Optional[float] = None   # set for ms/s/m/h/d/w
+    years: int = 0                    # set for 'y' (calendar)
+
+    def before(self, t: dt.datetime) -> dt.datetime:
+        if self.years:
+            try:
+                return t.replace(year=t.year - self.years)
+            except ValueError:  # 29 February
+                return t.replace(year=t.year - self.years, day=28)
+        return t - dt.timedelta(seconds=self.seconds)
+
+
+UNITS = {'ms': 0.001, 's': 1, 'sec': 1, 'm': 60, 'min': 60, 'h': 3600, 'd': 86400, 'w': 604800}
+
+
+def parse_delay(text: str) -> Delay:
+    m = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*(f|ms|s|sec|m|min|h|d|w|y)?\s*', text)
+    if not m:
+        raise UsageError(f'bad delay {text!r}: use e.g. 12f, 500ms, 1s, 2m, 1h, 1d, 1w, 1y')
+    value, unit = float(m[1]), m[2] or 's'
+    if value <= 0:
+        raise UsageError(f'delay must be positive: {text!r}')
+    if unit == 'f':
+        if value != int(value):
+            raise UsageError(f'frame delays are whole numbers: {text!r}')
+        return Delay(text, frames=int(value))
+    if unit == 'y':
+        if value != int(value):
+            raise UsageError(f'year delays are whole numbers: {text!r}')
+        return Delay(text, years=int(value))
+    return Delay(text, seconds=value * UNITS[unit])
+
+
+def parse_seconds(text: str) -> float:
+    if re.fullmatch(r'\s*0+(\.0+)?\s*', text):
+        return 0.0
+    d = parse_delay(text)
+    if d.seconds is None:
+        raise UsageError(f'expected a time such as 2.5s or 1m: {text!r}')
+    return d.seconds
+
+
+NAME_STAMPS = [
+    re.compile(r'(?<!\d)(\d{4})(\d{2})(\d{2})[_\-T ]?(\d{2})(\d{2})(\d{2})(?!\d)'),   # 20261013123001
+    re.compile(r'(\d{4})-(\d{2})-(\d{2})[ _T](\d{2})[:\-.](\d{2})[:\-.](\d{2})'),     # 2026-10-13 12.30.01
+]
+
+
+def time_from_name(name: str) -> Optional[dt.datetime]:
+    for pattern in NAME_STAMPS:
+        m = pattern.search(name)
+        if m:
+            try:
+                return dt.datetime(*map(int, m.groups()))
+            except ValueError:
+                continue
+    return None
+
+
+def time_from_exif(path: Path) -> Optional[dt.datetime]:
+    from PIL import Image
     try:
-        # ASCII Art Banner
-        print()
-        print("╔════════════════════════════════════════════════════════════╗")
-        print("║                                                            ║")
-        print("║              M O T I O N   E X T R A C T I O N             ║")
-        print("║                                                            ║")
-        print("║           Extract motion trails from your videos          ║")
-        print("║                                                            ║")
-        print("╚════════════════════════════════════════════════════════════╝")
-        print()
-        print("  💡 TIP: Press Enter to use default settings")
-        print("  ⌨️  Press Ctrl+C to exit anytime")
-        print()
-        print("─" * 62)
-        print()
+        with Image.open(path) as im:
+            exif = im.getexif()
+            value = exif.get_ifd(0x8769).get(36867) or exif.get(306)  # DateTimeOriginal, DateTime
+        return dt.datetime.strptime(str(value).strip(), '%Y:%m:%d %H:%M:%S') if value else None
+    except Exception:
+        return None
 
-        # Get input video path
-        print("📹 VIDEO INPUT")
-        print()
-        while True:
-            input_video = input("  Enter video file path: ").strip()
-            # Remove quotes if user copied path with quotes
-            input_video = input_video.strip('"').strip("'")
 
-            if os.path.exists(input_video):
-                print(f"  ✓ File found")
-                break
+def parse_when(text: str) -> Tuple[Optional[dt.datetime], Optional[dt.time]]:
+    """'YYYY-MM-DD HH:MM[:SS]' -> datetime; 'HH:MM[:SS]' -> clock time of day."""
+    text = text.strip().replace('T', ' ')
+    for fmt in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+        try:
+            return dt.datetime.strptime(text, fmt), None
+        except ValueError:
+            pass
+    for fmt in ('%H:%M:%S', '%H:%M'):
+        try:
+            return None, dt.datetime.strptime(text, fmt).time()
+        except ValueError:
+            pass
+    raise UsageError(f'bad time {text!r}: use HH:MM[:SS] or YYYY-MM-DD HH:MM[:SS]')
+
+
+# ---- ffmpeg ------------------------------------------------------------------------------------------
+
+def ffmpeg_exe() -> str:
+    exe = shutil.which('ffmpeg')
+    if exe:
+        return exe
+    try:
+        import imageio_ffmpeg  # optional: bundles an ffmpeg binary
+        return imageio_ffmpeg.get_ffmpeg_exe()
+    except Exception:
+        raise UsageError('ffmpeg not found: install it (e.g. brew install ffmpeg) or pip install imageio-ffmpeg')
+
+
+@dataclass
+class VideoInfo:
+    width: int
+    height: int
+    fps: str          # exact rate as ffmpeg writes it, e.g. 30000/1001
+    fps_value: float
+    duration: float
+    has_audio: bool
+
+
+def probe(path: Path) -> VideoInfo:
+    """Width/height after rotation metadata, frame rate, duration, audio presence. Uses ffprobe
+    when present, otherwise parses `ffmpeg -i`."""
+    if shutil.which('ffprobe'):
+        raw = subprocess.run(['ffprobe', '-v', 'error', '-show_streams', '-show_format', '-of', 'json', str(path)],
+                             capture_output=True, text=True)
+        if raw.returncode:
+            raise UsageError(f'cannot read video {path}: {raw.stderr.strip()}')
+        info = json.loads(raw.stdout)
+        video = next((s for s in info.get('streams', []) if s.get('codec_type') == 'video'), None)
+        if not video:
+            raise UsageError(f'no video stream in {path}')
+        w, h = int(video['width']), int(video['height'])
+        rotation = 0
+        for side in video.get('side_data_list', []):
+            rotation = int(side.get('rotation', rotation) or rotation)
+        rotation = int(video.get('tags', {}).get('rotate', rotation) or rotation)
+        if abs(rotation) % 180 == 90:  # phones store portrait video as rotated landscape
+            w, h = h, w
+        rate = video.get('avg_frame_rate') if video.get('avg_frame_rate') not in (None, '0/0') else video.get('r_frame_rate', '25/1')
+        num, den = (rate.split('/') + ['1'])[:2]
+        duration = float(info.get('format', {}).get('duration') or video.get('duration') or 0)
+        has_audio = any(s.get('codec_type') == 'audio' for s in info.get('streams', []))
+        return VideoInfo(w, h, rate, float(num) / float(den), duration, has_audio)
+    raw = subprocess.run([ffmpeg_exe(), '-hide_banner', '-i', str(path)], capture_output=True, text=True).stderr
+    m = re.search(r'Video:.*?(\d{2,5})x(\d{2,5}).*?([\d.]+) (?:fps|tbr)', raw)
+    d = re.search(r'Duration: (\d+):(\d+):([\d.]+)', raw)
+    if not m:
+        raise UsageError(f'cannot read video {path}')
+    duration = int(d[1]) * 3600 + int(d[2]) * 60 + float(d[3]) if d else 0.0
+    return VideoInfo(int(m[1]), int(m[2]), m[3], float(m[3]), duration, 'Audio:' in raw)
+
+
+class FrameReader:
+    """Decodes a video from `start` seconds as raw RGB frames of a fixed size (input seeking is
+    frame-accurate when transcoding)."""
+
+    def __init__(self, path: Path, start: float, width: int, height: int, duration: Optional[float] = None, frames: Optional[int] = None):
+        cmd = [ffmpeg_exe(), '-v', 'error', '-nostdin']
+        if start > 0:
+            cmd += ['-ss', f'{start:.6f}']
+        cmd += ['-i', str(path)]
+        if duration is not None:
+            cmd += ['-t', f'{duration:.6f}']
+        if frames is not None:
+            cmd += ['-frames:v', str(frames)]
+        cmd += ['-an', '-vf', f'scale={width}:{height}:flags=area', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-']
+        self.size = width * height * 3
+        self.shape = (height, width, 3)
+        self.proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+
+    def read(self) -> Optional[np.ndarray]:
+        buf = self.proc.stdout.read(self.size)
+        if len(buf) < self.size:
+            return None
+        return np.frombuffer(buf, np.uint8).reshape(self.shape)
+
+    def close(self) -> None:
+        self.proc.stdout.close()
+        self.proc.kill()
+        self.proc.wait()
+
+
+class VideoWriter:
+    def __init__(self, out: Path, width: int, height: int, fps: str, crf: int, preset: str,
+                 audio_from: Optional[Tuple[Path, float, Optional[float]]] = None):
+        cmd = [ffmpeg_exe(), '-v', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-s', f'{width}x{height}', '-r', fps, '-i', '-']
+        if audio_from:
+            path, start, duration = audio_from
+            cmd += ['-ss', f'{start:.6f}'] + (['-t', f'{duration:.6f}'] if duration is not None else [])
+            cmd += ['-i', str(path), '-map', '0:v', '-map', '1:a:0?', '-c:a', 'aac', '-b:a', '192k', '-shortest']
+        cmd += ['-c:v', 'libx264', '-crf', str(crf), '-preset', preset, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', str(out)]
+        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+
+    def write(self, frame: np.ndarray, name: Optional[str] = None) -> None:
+        self.proc.stdin.write(np.ascontiguousarray(frame).tobytes())
+
+    def close(self) -> None:
+        self.proc.stdin.close()
+        err = self.proc.stderr.read().decode(errors='replace')
+        if self.proc.wait():
+            raise RuntimeError(f'ffmpeg encoder failed: {err.strip()}')
+
+
+class FrameDirWriter:
+    def __init__(self, out: Path):
+        out.mkdir(parents=True, exist_ok=True)
+        self.out, self.count = out, 0
+
+    def write(self, frame: np.ndarray, name: Optional[str] = None) -> None:
+        from PIL import Image
+        self.count += 1
+        Image.fromarray(frame).save(self.out / (name or f'frame_{self.count:06d}.png'))
+
+    def close(self) -> None:
+        pass
+
+
+# ---- image sequences -----------------------------------------------------------------------------------
+
+MIT_ORIGIN = 'https://sailing.mit.edu'
+MIT_SPEC = re.compile(r'mit:(E|SE|SW|W):(\d{4}-\d{2}-\d{2})', re.I)
+MIT_PHOTO = re.compile(r'^/img/(E|SE|SW|W)/(\d{8})/(\d{14})\.jpg$')
+
+
+def cache_dir() -> Path:
+    return Path(os.environ.get('XDG_CACHE_HOME', Path.home() / '.cache')) / 'motion_extraction'
+
+
+@dataclass
+class Still:
+    """One image of a sequence: a local file, or a MIT photo downloaded on first use."""
+    name: str
+    time: Optional[dt.datetime]
+    path: Optional[Path] = None
+    url: Optional[str] = None
+
+    def local(self) -> Path:
+        if self.path is None:
+            target = cache_dir() / 'mit' / urllib.parse.urlparse(self.url).path.lstrip('/')
+            if not target.exists():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                request = urllib.request.Request(self.url, headers={'User-Agent': f'motion_extraction/{__version__}'})
+                with urllib.request.urlopen(request, timeout=30) as response:
+                    raw = response.read(16 * 1024 * 1024)
+                # Some MIT captures are "Snap timeout" JSON served as image/jpeg.
+                if not raw.startswith(b'\xff\xd8'):
+                    raise IOError(f'{self.name}: not a JPEG (camera timeout)')
+                tmp = target.with_suffix('.part')
+                tmp.write_bytes(raw)
+                tmp.replace(target)
+            self.path = target
+        return self.path
+
+
+def mit_index(camera: str, date: str) -> List[Still]:
+    from zoneinfo import ZoneInfo
+    day = dt.datetime.strptime(date, '%Y-%m-%d').replace(tzinfo=ZoneInfo('America/New_York'))
+    key = cache_dir() / 'mit' / 'index' / f'{camera}-{date}.json'
+    today = dt.datetime.now(ZoneInfo('America/New_York')).date()
+    if key.exists() and day.date() < today:  # past days are complete; today's index grows
+        assets = json.loads(key.read_text())
+    else:
+        query = urllib.parse.urlencode({'camera': camera, 'type': 'img', 'start': int(day.timestamp()),
+                                        'end': int((day + dt.timedelta(days=1)).timestamp()) - 1})
+        with urllib.request.urlopen(f'{MIT_ORIGIN}/cgi-bin/info?{query}', timeout=30) as response:
+            assets = sorted({a.get('source', '') for a in json.loads(response.read()).get('assets', [])})
+        key.parent.mkdir(parents=True, exist_ok=True)
+        key.write_text(json.dumps(assets))
+    out = []
+    for path in assets:
+        m = MIT_PHOTO.match(path)
+        if m and m[1] == camera:
+            out.append(Still(f'{camera}-{m[3]}.jpg', dt.datetime.strptime(m[3], '%Y%m%d%H%M%S'), url=MIT_ORIGIN + path))
+    return out
+
+
+def local_stills(spec: str, time_from: str) -> List[Still]:
+    p = Path(spec).expanduser()
+    if p.is_dir():
+        files = [f for f in p.iterdir() if f.suffix.lower() in IMAGE_SUFFIXES and not f.name.startswith('.')]
+    else:
+        files = [Path(f) for f in glob.glob(os.path.expanduser(spec)) if Path(f).suffix.lower() in IMAGE_SUFFIXES]
+    if not files:
+        raise UsageError(f'no images found for {spec!r}')
+    stills = []
+    for f in files:
+        t = None
+        if time_from in ('auto', 'name'):
+            t = time_from_name(f.name)
+        if t is None and time_from in ('auto', 'exif'):
+            t = time_from_exif(f)
+        if t is None and time_from == 'mtime':
+            t = dt.datetime.fromtimestamp(f.stat().st_mtime)
+        stills.append(Still(f.name, t, path=f))
+    timed = all(s.time for s in stills)
+    stills.sort(key=lambda s: (s.time, s.name) if timed else s.name)
+    if not timed:
+        for s in stills:
+            s.time = None  # partial timestamps would mislead; fall back to name order
+    return stills
+
+
+class StillLoader:
+    """Decodes stills at the output size, with a small cache (references are often reused)."""
+
+    def __init__(self, size: Optional[Tuple[int, int]] = None, keep: int = 8):
+        self.size, self.cache, self.keep = size, OrderedDict(), keep
+
+    def load(self, still: Still) -> np.ndarray:
+        if still.name in self.cache:
+            self.cache.move_to_end(still.name)
+            return self.cache[still.name]
+        from PIL import Image
+        with Image.open(still.local()) as im:
+            im = im.convert('RGB')
+            if self.size and im.size != self.size:
+                im = im.resize(self.size, Image.LANCZOS)
+            arr = np.asarray(im)
+        self.cache[still.name] = arr
+        while len(self.cache) > self.keep:
+            self.cache.popitem(last=False)
+        return arr
+
+
+def candidates(pool: List[Still], i: int, delay: Delay, tolerance: float, limit: int = 3) -> List[Still]:
+    """Reference candidates for pool[i], best first."""
+    if delay.frames is not None:
+        j = i - delay.frames
+        return [pool[j]] if j >= 0 else []
+    target = pool[i].time
+    if target is None:
+        raise UsageError(f'delay {delay.text} needs timestamps; use a frame delay (e.g. 1f) or --time-from')
+    want = delay.before(target)
+    # Never further from the ideal time than half the delay: a "1h" reference 50 min off is not
+    # an hour ago. Matters for sparse or irregular sequences.
+    tolerance = min(tolerance, 0.5 * (delay.seconds if delay.seconds is not None else delay.years * 365.25 * 86400))
+    near = [s for s in pool if s is not pool[i] and abs((s.time - want).total_seconds()) <= tolerance]
+    return sorted(near, key=lambda s: abs((s.time - want).total_seconds()))[:limit]
+
+
+def nearest_fixed(pool: List[Still], when: str) -> Still:
+    if re.fullmatch(r'\d+f?', when.strip()):
+        k = int(when.strip().rstrip('f'))
+        if k >= len(pool):
+            raise UsageError(f'--fixed {when}: only {len(pool)} images')
+        return pool[k]
+    at, clock = parse_when(when)
+    if any(s.time is None for s in pool):
+        raise UsageError('--fixed with a time needs timestamps; give a frame number instead')
+    if clock is not None:
+        at = dt.datetime.combine(pool[0].time.date(), clock)
+    return min(pool, key=lambda s: abs((s.time - at).total_seconds()))
+
+
+def filter_range(stills: List[Still], start: Optional[str], end: Optional[str]) -> List[Still]:
+    def keep(s: Still, when: Optional[str], after: bool) -> bool:
+        if not when:
+            return True
+        if s.time is None:
+            raise UsageError('--from/--to need timestamps')
+        at, clock = parse_when(when)
+        if not after:
+            # An end without seconds includes that whole minute (or day): --to 17:45 keeps 17:45:01.
+            pad = dt.timedelta(days=1) - dt.timedelta(microseconds=1) if re.fullmatch(r'\s*\d{4}-\d{2}-\d{2}\s*', when) \
+                else dt.timedelta(seconds=59.999999) if not re.search(r'\d:\d{2}:\d{2}', when) else dt.timedelta(0)
+            if at is not None:
+                at += pad
             else:
-                print("  ✗ Error: File not found!")
-                print()
+                clock = (dt.datetime.combine(dt.date(2000, 1, 1), clock) + pad).time()
+        value, bound = (s.time, at) if at is not None else (s.time.time(), clock)
+        return value >= bound if after else value <= bound
+    return [s for s in stills if keep(s, start, True) and keep(s, end, False)]
 
-        print()
-        print("─" * 62)
-        print()
 
-        # Get output path
-        print("💾 OUTPUT DESTINATION")
-        print()
-        default_output = os.path.join(os.path.dirname(input_video), "motion_extracted.mp4")
-        print(f"  Default: {os.path.basename(default_output)}")
-        output_input = input("  Press Enter for default, or type new path: ").strip()
-        output_video = output_input.strip('"').strip("'") if output_input else default_output
-        print(f"  ✓ Output: {os.path.basename(output_video)}")
+def mit_pool(camera: str, targets: List[Still], delays: List[Delay], day: List[Still]) -> List[Still]:
+    """The target day plus every other day a reference can fall on (an hour before 00:30 is
+    yesterday; 1d, 1w and 1y need their own days; the previous photo of the first may be too)."""
+    dates = set()
+    for d in delays:
+        if d.frames is None:
+            for t in (targets[0], targets[-1]):
+                dates.add(d.before(t.time).strftime('%Y-%m-%d'))
+    if any(d.frames is not None for d in delays) and targets[0] is day[0]:
+        dates.add((targets[0].time - dt.timedelta(days=1)).strftime('%Y-%m-%d'))
+    pool = {s.name: s for s in day}
+    for date in sorted(dates - {targets[0].time.strftime('%Y-%m-%d')}):
+        if date >= '2025-04-30':  # the start of MIT's archive
+            for s in mit_index(camera, date):
+                pool.setdefault(s.name, s)
+    return sorted(pool.values(), key=lambda s: s.time)
 
-        print()
-        print("─" * 62)
-        print()
 
-        # Mode selection
-        print("🎨 EFFECT MODE")
-        print()
-        print("  1 → Standard Motion (default)")
-        print("      Delayed inverted overlay - classic motion trails")
-        print()
-        print("  2 → Chromatic Motion (rainbow effect)")
-        print("      RGB channels with different delays - colorful motion trails")
-        print()
-        print("  3 → Fixed Frame Comparison")
-        print("      Compare all frames to one reference point - show all changes")
-        print()
-        print("  4 → Frame Difference (analytical)")
-        print("      Pure frame subtraction - clean motion silhouettes")
-        print()
-        mode_input = input("  Choose mode [1]: ").strip()
-        if mode_input == "2":
-            effect_mode = "chromatic"
-            print("  ✓ Mode: Chromatic Motion")
-        elif mode_input == "3":
-            effect_mode = "fixed"
-            print("  ✓ Mode: Fixed Frame Comparison")
-        elif mode_input == "4":
-            effect_mode = "difference"
-            print("  ✓ Mode: Frame Difference")
+# ---- runs ---------------------------------------------------------------------------------------------
+
+@dataclass
+class Options:
+    mode: str
+    contrast: float
+    delays: List[Delay]          # three (one per channel); empty with fixed
+    fixed: Optional[str]
+    align: bool
+    normalize: bool
+    out: Path
+    frames_out: bool
+    width: Optional[int]
+    scale: Optional[float]
+    crf: int
+    preset: str
+    quiet: bool
+    dry_run: bool
+    preview: bool
+
+
+class Progress:
+    def __init__(self, total: Optional[int], quiet: bool):
+        self.total, self.quiet, self.done, self.last = total, quiet, 0, 0.0
+        self.tty = sys.stderr.isatty()
+
+    def step(self) -> None:
+        self.done += 1
+        now = time.monotonic()
+        if self.quiet or now - self.last < (0.2 if self.tty else 5):
+            return
+        self.last = now
+        text = f'{self.done}/{self.total} frames' if self.total else f'{self.done} frames'
+        print(('\r' if self.tty else '') + f'motion_extraction: {text}', end='' if self.tty else '\n', file=sys.stderr, flush=True)
+
+    def finish(self) -> None:
+        if not self.quiet and self.tty and self.done:
+            print(file=sys.stderr)
+
+
+def output_size(w: int, h: int, opts: Options) -> Tuple[int, int]:
+    if opts.width:
+        w, h = opts.width, round(h * opts.width / w)
+    elif opts.scale:
+        w, h = round(w * opts.scale), round(h * opts.scale)
+    if opts.preview:
+        f = min(1.0, 960 / w)
+        w, h = round(w * f), round(h * f)
+    return max(2, w // 2 * 2), max(2, h // 2 * 2)  # even sizes for yuv420p
+
+
+class ChangeLog:
+    """Per-frame change, for the summary: the mean, and when the most change happened."""
+
+    def __init__(self):
+        self.values: List[Tuple[float, str]] = []
+
+    def add(self, value: float, label: str) -> None:
+        self.values.append((value, label))
+
+    def summary(self) -> Dict:
+        if not self.values:
+            return {}
+        v = np.array([x for x, _ in self.values])
+        top = sorted(self.values, reverse=True)[:5]
+        return {'mean': round(float(v.mean()), 5), 'max': round(float(v.max()), 5),
+                'most_change': [{'at': label, 'change': round(x, 5)} for x, label in top]}
+
+
+def run_video(path: Path, opts: Options, start: float, duration: Optional[float], audio: bool) -> Dict:
+    info = probe(path)
+    w, h = output_size(info.width, info.height, opts)
+    fps = info.fps_value
+    channel_frames: List[int] = []
+    for d in opts.delays:
+        if d.years:
+            raise UsageError('year delays need an image sequence with timestamps')
+        k = d.frames if d.frames is not None else round(d.seconds * fps)
+        if k < 1:
+            raise UsageError(f'delay {d.text} is shorter than one frame at {fps:.3f} fps')
+        channel_frames.append(k)
+    lead = max(channel_frames) if channel_frames else 0
+    t0 = start + lead / fps   # output begins where every reference exists
+    if opts.preview and duration is None:
+        duration = 5.0
+    if duration is None and info.duration:
+        duration = max(0.0, info.duration - t0)
+    if info.duration and t0 >= info.duration:
+        raise UsageError(f'delay {lead / fps:.2f}s leaves nothing of a {info.duration:.2f}s video')
+    total = int(duration * fps) if duration else None
+    plan = {'input': str(path), 'kind': 'video', 'size': [w, h], 'fps': info.fps, 'start_s': round(t0, 3),
+            'duration_s': round(duration, 3) if duration else None, 'frames_expected': total,
+            'delays_frames': channel_frames or None, 'fixed': opts.fixed}
+    if opts.dry_run:
+        return plan
+    # One decoder per distinct delay, read in lockstep: memory does not grow with the delay.
+    nudge = 0.25 / fps  # seek slightly early so float rounding never skips the intended frame
+    seek = lambda t: max(0.0, t - nudge) if t > 0 else 0.0
+    fixed_ref = None
+    readers: Dict[int, FrameReader] = {}
+    if opts.fixed is not None:
+        when = opts.fixed.strip()
+        t_fixed = int(when.rstrip('f')) / fps if re.fullmatch(r'\d+f?', when) else parse_seconds(when)  # bare integer = frame
+        r = FrameReader(path, seek(t_fixed), w, h, frames=1)
+        fixed_ref = r.read()
+        r.close()
+        if fixed_ref is None:
+            raise UsageError(f'--fixed {opts.fixed}: no frame there')
+    current = FrameReader(path, seek(t0), w, h, duration)
+    for k in sorted(set(channel_frames)):
+        readers[k] = FrameReader(path, seek(t0 - k / fps), w, h, duration)
+    writer = FrameDirWriter(opts.out) if opts.frames_out else VideoWriter(
+        opts.out, w, h, info.fps, opts.crf, opts.preset, (path, t0, duration) if audio and info.has_audio else None)
+    progress, log, n = Progress(total, opts.quiet), ChangeLog(), 0
+    try:
+        while True:
+            frame = current.read()
+            if frame is None:
+                break
+            if fixed_ref is not None:
+                refs = [prepare(frame, fixed_ref, opts.align, opts.normalize)] * 3
+            else:
+                raw = {k: r.read() for k, r in readers.items()}
+                if any(v is None for v in raw.values()):
+                    break
+                ready = {k: prepare(frame, v, opts.align, opts.normalize) for k, v in raw.items()}
+                refs = [ready[k] for k in channel_frames]
+            image, change = extract(frame, refs, opts.mode, opts.contrast)
+            writer.write(image)
+            log.add(change, f'{t0 + n / fps:.3f}s')
+            n += 1
+            progress.step()
+    finally:
+        progress.finish()
+        current.close()
+        for r in readers.values():
+            r.close()
+        writer.close()
+    return {**plan, 'output': str(opts.out), 'frames_written': n,
+            'audio': bool(audio and info.has_audio and not opts.frames_out), 'change': log.summary()}
+
+
+def run_stills(pool: List[Still], targets: List[Still], opts: Options, tolerance: Optional[float], fps: str,
+               keep_missing: bool, source: str) -> Dict:
+    timed = all(s.time for s in pool)
+    if tolerance is None:
+        # Half again the typical spacing: tolerates a lost photo, never picks a far one.
+        gaps = np.diff([s.time.timestamp() for s in pool]) if timed and len(pool) > 1 else np.array([1.0])
+        tolerance = max(1.0, 1.5 * float(np.median(gaps)))
+    index = {id(s): i for i, s in enumerate(pool)}
+    fixed = nearest_fixed(pool, opts.fixed) if opts.fixed is not None else None
+    jobs, missing = [], 0
+    for t in targets:
+        i = index[id(t)]
+        refs = [[fixed]] * 3 if fixed else [candidates(pool, i, d, tolerance) for d in opts.delays]
+        if not any(refs) or (not keep_missing and not all(refs)):
+            missing += 1
+            continue
+        jobs.append((t, refs))
+    label = lambda s: s.time.isoformat(sep=' ') if s.time else s.name
+    plan = {'input': source, 'kind': 'images', 'images': len(pool), 'targets': len(targets), 'frames_expected': len(jobs),
+            'skipped_no_reference': missing, 'tolerance_s': round(tolerance, 1), 'fps': fps,
+            'first': label(jobs[0][0]) if jobs else None, 'last': label(jobs[-1][0]) if jobs else None,
+            'fixed': fixed.name if fixed else None,
+            'example': {'frame': jobs[0][0].name, 'references': [c[0].name if c else None for c in jobs[0][1]]} if jobs else None}
+    if opts.dry_run:
+        return plan
+    if not jobs:
+        raise UsageError(f'no frame has a reference ({missing} skipped); widen --tolerance or check the delay')
+    first = StillLoader().load(jobs[0][0])
+    w, h = output_size(first.shape[1], first.shape[0], opts)
+    loader = StillLoader((w, h))
+    writer = FrameDirWriter(opts.out) if opts.frames_out else VideoWriter(opts.out, w, h, fps, opts.crf, opts.preset)
+    # Download MIT photos a few frames ahead.
+    fetcher = concurrent.futures.ThreadPoolExecutor(4)
+    remote, seen = [], set()
+    for t, refs in jobs:
+        for s in [t] + [cs[0] for cs in refs if cs]:
+            if s.path is None and s.name not in seen:
+                seen.add(s.name)
+                remote.append(s)
+    ahead = 0
+    progress, log, n, unreadable = Progress(len(jobs), opts.quiet), ChangeLog(), 0, 0
+    try:
+        for j, (t, refs) in enumerate(jobs):
+            while ahead < len(remote) and ahead < (j + 6) * 4:
+                fetcher.submit(remote[ahead].local)
+                ahead += 1
+            try:
+                frame = loader.load(t)
+            except Exception:
+                unreadable += 1
+                continue
+            prepared: Dict[str, Prepared] = {}
+            channel: List[Optional[Prepared]] = []
+            for cs in refs:
+                ref = None
+                for c in cs:  # next candidate if one cannot be read (camera timeouts)
+                    if c.name in prepared:
+                        ref = prepared[c.name]
+                        break
+                    try:
+                        ref = prepared[c.name] = prepare(frame, loader.load(c), opts.align, opts.normalize)
+                        break
+                    except Exception:
+                        continue
+                channel.append(ref)
+            if not any(channel) or (not keep_missing and not all(channel)):
+                unreadable += 1
+                continue
+            image, change = extract(frame, channel, opts.mode, opts.contrast)
+            writer.write(image, Path(t.name).stem + '_motion.png')
+            log.add(change, label(t))
+            n += 1
+            progress.step()
+    finally:
+        progress.finish()
+        fetcher.shutdown(wait=False, cancel_futures=True)
+        writer.close()
+    return {**plan, 'size': [w, h], 'output': str(opts.out), 'frames_written': n, 'skipped_unreadable': unreadable,
+            'change': log.summary()}
+
+
+# ---- command line ------------------------------------------------------------------------------------
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog='motion_extraction',
+        description='Posy-style motion extraction: overlay a delayed, inverted copy so only change remains. '
+                    'Works on videos and on timestamped image sequences (delays up to years).',
+        epilog='examples:\n'
+               '  motion_extraction dance.mp4                          1 s delay, Posy look\n'
+               '  motion_extraction dance.mp4 --delays 0.2s,0.4s,0.6s  chromatic trails\n'
+               '  motion_extraction street.mp4 --fixed 0 --mode abs    what changed since the first frame\n'
+               '  motion_extraction timelapse/ --delay 1h --fps 12     each photo vs an hour earlier\n'
+               '  motion_extraction mit:E:2026-10-13 --from 12:00 --to 13:00 --delay 1y\n'
+               '  motion_extraction clip.mp4 --preview                 5 s at <= 960 px wide\n'
+               '  motion_extraction clip.mp4 --dry-run                 plan only, JSON\n',
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('input', help='video file, image directory or glob, or mit:CAMERA:YYYY-MM-DD')
+    p.add_argument('-o', '--out', help='output video (.mp4/.mov/.mkv), or a directory for PNG frames (default: next to the input)')
+    ref = p.add_mutually_exclusive_group()
+    ref.add_argument('--delay', help='reference delay: 12f, 500ms, 1s, 2m, 1h, 1d, 1w, 1y (default: 1s for video, 1f for images)')
+    ref.add_argument('--delays', help='three delays R,G,B, one per colour channel (chromatic)')
+    ref.add_argument('--fixed', help='fixed reference: frame number (0, 12f), video time (2.5s), or image time (HH:MM, YYYY-MM-DD HH:MM)')
+    p.add_argument('--mode', choices=['signed', 'abs'], default='signed', help='signed: grey = unchanged, lighter/darker kept (default); abs: change on black')
+    p.add_argument('--contrast', type=float, help="difference gain (default 0.5 for signed = Posy's 50%% overlay; 3 for abs)")
+    p.add_argument('--align', choices=['auto', 'on', 'off'], default='auto', help='shift-align each reference (auto: on for images, off for video)')
+    p.add_argument('--normalize', choices=['auto', 'on', 'off'], default='auto', help='match reference exposure per channel (auto: on for images, off for video)')
+    g = p.add_argument_group('video')
+    g.add_argument('--start', default='0', help='start time in the input, e.g. 12s or 1m (default 0)')
+    g.add_argument('--duration', help='output length, e.g. 10s')
+    g.add_argument('--no-audio', action='store_true', help='drop the input audio')
+    g = p.add_argument_group('images')
+    g.add_argument('--from', dest='from_', metavar='WHEN', help='first image: HH:MM[:SS] (clock time, any day) or YYYY-MM-DD HH:MM')
+    g.add_argument('--to', metavar='WHEN', help='last image, same forms')
+    g.add_argument('--time-from', choices=['auto', 'name', 'exif', 'mtime'], default='auto', help='image timestamps (auto: file name, then EXIF)')
+    g.add_argument('--tolerance', help='how far a reference may sit from its ideal time (default 1.5 x the median spacing, at most half the delay)')
+    g.add_argument('--fps', default='24', help='output frame rate for image sequences (default 24)')
+    g.add_argument('--keep-missing', action='store_true', help='render frames with a missing reference (that channel neutral) instead of skipping them')
+    g = p.add_argument_group('output')
+    g.add_argument('--width', type=int, help='output width in pixels (height follows)')
+    g.add_argument('--scale', type=float, help='output scale factor, e.g. 0.5')
+    g.add_argument('--crf', type=int, default=18, help='x264 quality, lower is better (default 18)')
+    g.add_argument('--preset', default='medium', help='x264 preset (default medium)')
+    g.add_argument('--preview', action='store_true', help='quick look: 5 s of video or 24 images, at most 960 px wide')
+    g.add_argument('--dry-run', action='store_true', help='print the plan (frames, references found) as JSON and stop')
+    g.add_argument('-q', '--quiet', action='store_true', help='no progress on stderr')
+    p.add_argument('--version', action='version', version=f'%(prog)s {__version__}')
+    return p
+
+
+def default_out(source: str) -> Path:
+    m = MIT_SPEC.fullmatch(source)
+    if m:
+        return Path(f'mit_{m[1].upper()}_{m[2].replace("-", "")}_motion.mp4')
+    p = Path(source.rstrip('/')).expanduser()
+    if p.is_file():
+        return p.with_name(p.stem + '_motion.mp4')
+    if p.is_dir():
+        return p.with_name(p.name + '_motion.mp4')
+    return Path('motion.mp4')
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    args = build_parser().parse_args(argv)
+    started = time.monotonic()
+    try:
+        source = args.input
+        mit = MIT_SPEC.fullmatch(source)
+        if not mit and not Path(source).expanduser().exists() and not glob.has_magic(source):
+            raise UsageError(f'input not found: {source}' + (' (MIT sources look like mit:E:2026-10-13)' if source.lower().startswith('mit') else ''))
+        is_video = not mit and Path(source).expanduser().is_file() and Path(source).suffix.lower() not in IMAGE_SUFFIXES
+        if args.delays:
+            delays = [parse_delay(x) for x in args.delays.split(',')]
+            if len(delays) != 3:
+                raise UsageError('--delays takes three delays: R,G,B')
+        elif args.fixed is not None:
+            delays = []
         else:
-            effect_mode = "standard"
-            print("  ✓ Mode: Standard Motion")
-
-        print()
-        print("─" * 62)
-        print()
-
-        # Mode-specific parameters
-        if effect_mode == "standard":
-            # Get time delay
-            print("⏱️  TIME DELAY SETTINGS")
-            print()
-            print("  ℹ️  Longer delay = more dramatic | Shorter delay = more subtle")
-            print()
-            while True:
-                try:
-                    delay_input = input("  Time delay in seconds [1.0]: ").strip()
-                    time_delay = float(delay_input) if delay_input else 1.0
-                    if time_delay < 0:
-                        print("  ✗ Must be positive!")
-                        continue
-                    print(f"  ✓ Delay: {time_delay}s")
-                    break
-                except ValueError:
-                    print("  ✗ Invalid number!")
-
-            print()
-            print("─" * 62)
-            print()
-
-        elif effect_mode == "chromatic":
-            # Get chromatic settings
-            print("🌈 CHROMATIC SETTINGS")
-            print()
-            print("  ℹ️  Creates rainbow motion trails with RGB color separation")
-            print()
-            while True:
-                try:
-                    base_input = input("  Base delay in seconds [1.0]: ").strip()
-                    base_delay = float(base_input) if base_input else 1.0
-                    if base_delay < 0:
-                        print("  ✗ Must be positive!")
-                        continue
-                    break
-                except ValueError:
-                    print("  ✗ Invalid number!")
-
-            print()
-            while True:
-                try:
-                    spread_input = input("  RGB spread (color separation) [0.5]: ").strip()
-                    spread = float(spread_input) if spread_input else 0.5
-                    if spread < 0:
-                        print("  ✗ Must be positive!")
-                        continue
-                    break
-                except ValueError:
-                    print("  ✗ Invalid number!")
-
-            # Calculate RGB delays
-            red_delay = max(0, base_delay - spread)
-            green_delay = base_delay
-            blue_delay = base_delay + spread
-
-            print()
-            print(f"  ✓ Red: {red_delay}s | Green: {green_delay}s | Blue: {blue_delay}s")
-            print(f"  ℹ️  Higher spread = more rainbow effect | Lower = subtle color shift")
-
-            print()
-            print("─" * 62)
-            print()
-
-        elif effect_mode == "fixed":
-            # Get fixed frame settings
-            print("📍 FIXED FRAME SETTINGS")
-            print()
-            print("  ℹ️  All frames compared to one reference point in time")
-            print()
-            while True:
-                try:
-                    ref_input = input("  Reference time in seconds [0.0]: ").strip()
-                    reference_time = float(ref_input) if ref_input else 0.0
-                    if reference_time < 0:
-                        print("  ✗ Must be positive!")
-                        continue
-                    print(f"  ✓ Comparing all frames to {reference_time}s reference")
-                    break
-                except ValueError:
-                    print("  ✗ Invalid number!")
-
-            print()
-            print("─" * 62)
-            print()
-
-        elif effect_mode == "difference":
-            # Get frame difference settings
-            print("➖ FRAME DIFFERENCE SETTINGS")
-            print()
-            print("  ℹ️  Shows pure motion as differences between frames")
-            print()
-            while True:
-                try:
-                    delay_input = input("  Time delay in seconds [1.0]: ").strip()
-                    time_delay = float(delay_input) if delay_input else 1.0
-                    if time_delay < 0:
-                        print("  ✗ Must be positive!")
-                        continue
-                    print(f"  ✓ Delay: {time_delay}s")
-                    break
-                except ValueError:
-                    print("  ✗ Invalid number!")
-
-            print()
-            print("─" * 62)
-            print()
-
-        # Ask about quality/speed tradeoff
-        print("🎬 QUALITY SETTINGS")
-        print()
-        print("  1 → Full quality (slower, original resolution)")
-        print("  2 → 75% size (~2x faster)")
-        print("  3 → 50% size (~4x faster)")
-        print()
-        quality_input = input("  Choose quality [1]: ").strip()
-        if quality_input == "2":
-            scale_factor = 0.75
-            print("  ✓ Quality: 75% (faster)")
-        elif quality_input == "3":
-            scale_factor = 0.5
-            print("  ✓ Quality: 50% (much faster)")
+            delays = [parse_delay(args.delay or ('1s' if is_video else '1f'))] * 3
+        out = Path(args.out).expanduser() if args.out else default_out(source)
+        frames_out = bool(args.out) and (args.out.endswith('/') or out.is_dir() or out.suffix == '')
+        if not frames_out and out.suffix.lower() not in ('.mp4', '.mov', '.mkv', '.m4v'):
+            raise UsageError(f'output {out} is not a video (.mp4/.mov/.mkv) or a directory')
+        opts = Options(
+            mode=args.mode, contrast=args.contrast if args.contrast is not None else DEFAULT_CONTRAST[args.mode],
+            delays=delays, fixed=args.fixed,
+            align={'on': True, 'off': False}.get(args.align, not is_video),
+            normalize={'on': True, 'off': False}.get(args.normalize, not is_video),
+            out=out, frames_out=frames_out, width=args.width, scale=args.scale, crf=args.crf, preset=args.preset,
+            quiet=args.quiet, dry_run=args.dry_run, preview=args.preview)
+        if not args.dry_run and not frames_out:
+            out.parent.mkdir(parents=True, exist_ok=True)
+        if is_video:
+            result = run_video(Path(source).expanduser(), opts, parse_seconds(args.start),
+                               parse_seconds(args.duration) if args.duration else None, not args.no_audio)
         else:
-            scale_factor = 1.0
-            print("  ✓ Quality: 100% (full)")
-
-        print()
-        print("─" * 62)
-        print()
-
-        # Ask about trimming edges (only for standard, chromatic, and difference modes)
-        if effect_mode in ["standard", "chromatic", "difference"]:
-            print("✂️  TRIM SETTINGS")
-            print()
-            if effect_mode == "standard" or effect_mode == "difference":
-                print(f"  Trim {time_delay}s from start/end to keep only overlapping section?")
-            else:  # chromatic
-                max_delay = blue_delay
-                print(f"  Trim {max_delay}s from start/end to keep only overlapping section?")
-            print()
-            trim_input = input("  Trim edges [Y/n]: ").strip().lower()
-            trim_edges = trim_input == "" or trim_input in ['y', 'yes']
-            print(f"  ✓ Trim: {'Yes' if trim_edges else 'No'}")
-
-            print()
-            print("─" * 62)
-            print()
-        else:
-            # Fixed mode doesn't need trimming
-            trim_edges = False
-
-        # Set opacity to fixed value
-        opacity = 0.5
-
-        # Confirm settings
-        print()
-        print("═" * 62)
-        print()
-        print("📋 PROCESSING SUMMARY")
-        print()
-        print("┌────────────────────────────────────────────────────────────┐")
-        print(f"│  Input:     {os.path.basename(input_video)[:44]:<44} │")
-        print(f"│  Output:    {os.path.basename(output_video)[:44]:<44} │")
-
-        # Mode-specific summary
-        if effect_mode == "standard":
-            mode_str = "Standard Motion"
-            print(f"│  Mode:      {mode_str:<44} │")
-            print(f"│  Delay:     {str(time_delay) + 's':<44} │")
-            print(f"│  Trim:      {('Yes' if trim_edges else 'No'):<44} │")
-        elif effect_mode == "chromatic":
-            mode_str = "Chromatic Motion"
-            print(f"│  Mode:      {mode_str:<44} │")
-            print(f"│  RGB:       R:{red_delay}s G:{green_delay}s B:{blue_delay}s{'':<22} │")
-            print(f"│  Trim:      {('Yes' if trim_edges else 'No'):<44} │")
-        elif effect_mode == "fixed":
-            mode_str = "Fixed Frame"
-            print(f"│  Mode:      {mode_str:<44} │")
-            print(f"│  Reference: {str(reference_time) + 's':<44} │")
-        elif effect_mode == "difference":
-            mode_str = "Frame Difference"
-            print(f"│  Mode:      {mode_str:<44} │")
-            print(f"│  Delay:     {str(time_delay) + 's':<44} │")
-            print(f"│  Trim:      {('Yes' if trim_edges else 'No'):<44} │")
-
-        print(f"│  Quality:   {str(int(scale_factor*100)) + '%':<44} │")
-        print(f"│  Opacity:   {str(int(opacity*100)) + '%':<44} │")
-        print("└────────────────────────────────────────────────────────────┘")
-        print()
-        print("═" * 62)
-        print()
-
-        confirm = input("🚀 Start processing? [Y/n]: ").strip().lower()
-        if confirm == "" or confirm in ['y', 'yes']:
-            print()
-            print("⚙️  Processing...")
-            print()
-
-            # Call appropriate processing function based on mode
-            if effect_mode == "standard":
-                process_video_with_delay(
-                    input_path=input_video,
-                    output_path=output_video,
-                    time_delay=time_delay,
-                    opacity=opacity,
-                    scale_factor=scale_factor,
-                    trim_edges=trim_edges
-                )
-            elif effect_mode == "chromatic":
-                process_chromatic_mode(
-                    input_path=input_video,
-                    output_path=output_video,
-                    red_delay=red_delay,
-                    green_delay=green_delay,
-                    blue_delay=blue_delay,
-                    opacity=opacity,
-                    scale_factor=scale_factor,
-                    trim_edges=trim_edges
-                )
-            elif effect_mode == "fixed":
-                process_fixed_frame_mode(
-                    input_path=input_video,
-                    output_path=output_video,
-                    reference_time=reference_time,
-                    opacity=opacity,
-                    scale_factor=scale_factor
-                )
-            elif effect_mode == "difference":
-                process_frame_difference_mode(
-                    input_path=input_video,
-                    output_path=output_video,
-                    time_delay=time_delay,
-                    scale_factor=scale_factor,
-                    trim_edges=trim_edges
-                )
-        else:
-            print()
-            print("❌ Cancelled")
-            print()
+            if mit:
+                camera, date = mit[1].upper(), mit[2]
+                every = mit_index(camera, date)
+                if not every:
+                    raise UsageError(f'MIT has no {camera} photos on {date} (the archive starts 2025-04-30)')
+            else:
+                every = local_stills(source, args.time_from)
+            targets = filter_range(every, args.from_, args.to)
+            if args.preview:
+                targets = targets[:24]
+            if not targets:
+                raise UsageError('no images in the --from/--to range')
+            pool = mit_pool(camera, targets, delays, every) if mit else every
+            tolerance = parse_seconds(args.tolerance) if args.tolerance else None
+            result = run_stills(pool, targets, opts, tolerance, args.fps, args.keep_missing, source)
+        result.update({'mode': opts.mode, 'contrast': opts.contrast, 'delays': [d.text for d in delays] or None,
+                       'align': opts.align, 'normalize': opts.normalize, 'dry_run': opts.dry_run,
+                       'elapsed_s': round(time.monotonic() - started, 2)})
+        print(json.dumps(result, indent=1))
+        return 0
+    except UsageError as e:
+        print(f'motion_extraction: error: {e}', file=sys.stderr)
+        return 2
     except KeyboardInterrupt:
-        print()
-        print()
-        print("❌ Script stopped by user (Ctrl+C)")
-        print()
-        sys.exit(0)
+        print('motion_extraction: interrupted', file=sys.stderr)
+        return 130
+    except Exception as e:  # one clear line for agents and scripts
+        print(f'motion_extraction: failed: {type(e).__name__}: {e}', file=sys.stderr)
+        return 1
+
+
+if __name__ == '__main__':
+    sys.exit(main())

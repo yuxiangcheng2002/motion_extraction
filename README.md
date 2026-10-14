@@ -1,434 +1,271 @@
-# Posy Shift: a motion extraction technique with CLI control
+# motion_extraction
 
-A Python script that extracts and visualizes motion from videos using four different techniques: standard motion trails, chromatic RGB separation, fixed frame comparison, and frame difference analysis. Transform ordinary footage into glowing, abstract animations that reveal movement over time.
+Overlay a delayed, inverted copy of a video on itself and everything that stayed still cancels to grey. Only change is left. The technique is Posy's; watch his video first, it is short and better than any description:
 
-## Inspiration
+**[Motion Extraction, by Posy (YouTube, 2024)](https://www.youtube.com/watch?v=NSS6yAMZF78)**
 
-This project automates the motion extraction technique created by **Michiel de Boer (Posy)**, a YouTube creator who develops educational experiments and artistic applications of video techniques.
+This tool does it from the command line, for videos and for timestamped photo sequences. On photo sequences the delay can be a minute, an hour, a day or a year, which a video cannot give you.
 
-The technique isolates and visualizes changes occurring over time by removing static elements from footage, transforming ordinary scenes into glowing, abstract animations that reveal imperceptible movements.
+![A synthetic scene: a boat sails right, a ball rises, a window lights up. Panels show now, one second earlier, the signed difference, the absolute difference, the chromatic version and the difference from the first frame.](docs/how-it-works.png)
 
-**Original Tutorial:**
-- **Video:** [Motion Extraction](https://www.youtube.com/watch?v=NSS6yAMZF78) by Posy
-- **Article:** [Motion Extraction on Colossal](https://www.thisiscolossal.com/2024/01/motion-extraction/)
+*Synthetic scene (`docs/make_figure.py`). A boat sails right, a ball rises and a window lights up. In the signed result, the window and the ball's new position are lighter than grey and its old position is darker; the posts and the dock vanish. The absolute difference shows where something changed, but not which way. In the chromatic version each colour channel uses a different delay, so the boat leaves a rainbow trail.*
 
-**Technical Implementations:**
-- **[Posy Motion Extraction - Part 1](https://martinoshelf.neocities.org/posy-motion-part1)** by Martino Trapanotto (May 2024)
-  - Comprehensive technical exploration of motion extraction approaches
-  - Compares Python/OpenCV implementations (frame subtraction, weighted blending) with FFmpeg solutions
-  - Discusses `tblend` and `tmix` filters for temporal blending
-  - Addresses memory efficiency and practical implementation challenges
+## How it works
 
-This script automates the entire process with a simple command-line interface, making the technique accessible to anyone.
+Posy's overlay is a 50% blend of the frame and an inverted earlier frame:
+
+```
+out = 0.5 * now + 0.5 * (1 - then) = 0.5 + 0.5 * (now - then)
+```
+
+So the effect is a **signed difference** on a mid-grey background. Unchanged pixels sit at grey. Pixels that got lighter go above grey, and pixels that got darker go below. The **delay** chooses which changes you see:
+- a short delay shows fast motion;
+- a long delay shows slow change and hides fast motion that came and went in between.
+
+The four effects people usually describe as separate modes are this one operation with different references:
+
+| Effect | Reference | Flag |
+| --- | --- | --- |
+| Motion trails (Posy's standard) | the frame `D` earlier | `--delay D` |
+| Chromatic trails | a different delay per colour channel (R, G, B) | `--delays R,G,B` |
+| Change since a moment | one fixed frame | `--fixed WHEN` |
+| Difference on black | absolute instead of signed | `--mode abs` |
+
+`--contrast` scales the difference. The default 0.5 is exactly Posy's 50% overlay. Raise it, for example to 1 or 2, to bring out faint change.
 
 ## Install
 
-### Requirements
-- Python 3.7 or higher
-- FFmpeg (automatically installed via moviepy)
+You need Python 3.9 or later, numpy, Pillow, and ffmpeg. Install the Python packages:
 
-### Setup
-
-1. Navigate to the project folder:
-```bash
-cd motion_extraction
-```
-
-2. Install dependencies:
 ```bash
 pip install -r requirements.txt
 ```
 
-That's it! The script will automatically handle FFmpeg installation through `imageio_ffmpeg`.
+Then get ffmpeg, either from Homebrew (macOS; Linux and Windows have their own packages):
 
-## Quick Start
-
-Run the script:
 ```bash
-python motion_extraction.py
+brew install ffmpeg
 ```
 
-**Enter your video file path, then press Enter 5 times to use default settings!**
+or from pip, if you have no ffmpeg on the system:
 
-**Press Ctrl+C anytime to exit the script.**
-
-That's it - the script will start processing with optimal defaults (including automatic edge trimming).
-
-## Effect Modes
-
-The script offers four different motion extraction techniques:
-
-### 1. Standard Motion (Default)
-- **What it does**: Overlays a delayed, inverted copy of the video on itself
-- **Best for**: General motion visualization, showing movement trails
-- **Effect**: Classic "ghost" or motion trail effect
-- **Example use**: Visualizing dance movements, sports action, traffic flow
-
-### 2. Chromatic Motion (Rainbow Effect)
-- **What it does**: Applies different time delays to Red, Green, and Blue channels separately
-- **Best for**: Artistic psychedelic effects, highlighting motion with color
-- **Effect**: Rainbow-colored motion trails with RGB separation (chromatic aberration)
-- **Example use**: Music videos, abstract art, creative motion visualization
-
-### 3. Fixed Frame Comparison
-- **What it does**: Compares all frames to one specific reference frame
-- **Best for**: Showing cumulative changes from a baseline moment
-- **Effect**: Reveals everything that changed since a specific point in time
-- **Example use**: Surveillance analysis, time-lapse changes, "what moved" detection
-
-### 4. Frame Difference (Analytical)
-- **What it does**: Subtracts delayed frames to show pure motion differences
-- **Best for**: Technical/analytical applications, clean motion isolation
-- **Effect**: Motion appears as bright silhouettes on dark background (amplified for visibility)
-- **Example use**: Quality control, scientific analysis, motion tracking, security monitoring
-
-## Usage
-
-### Interactive Mode
-
-The script uses a streamlined interface where **you can press Enter to use all defaults**:
-
-1. **Video Path**: Enter the full path to your video file (required)
-2. **Output Path**: Press Enter for `motion_extracted.mp4` in the same folder
-3. **Time Delay**: Press Enter for 1.0 seconds
-4. **Quality**: Press Enter for full quality (option 1)
-5. **Trim Edges**: Press Enter to trim (Yes) - removes delay time from start/end
-6. **Confirm**: Press Enter to start processing
-
-### Example Session (Using All Defaults)
-
-The script displays:
-
-```
-╔════════════════════════════════════════════════════════════╗
-║                                                            ║
-║              M O T I O N   E X T R A C T I O N             ║
-║                                                            ║
-║           Extract motion trails from your videos          ║
-║                                                            ║
-╚════════════════════════════════════════════════════════════╝
-
-  💡 TIP: Press Enter to use default settings
-
-──────────────────────────────────────────────────────────────
-
-📹 VIDEO INPUT
-
-  Enter video file path: /Users/me/Videos/dance.mp4
-  ✓ File found
-
-──────────────────────────────────────────────────────────────
-
-💾 OUTPUT DESTINATION
-
-  Default: motion_extracted.mp4
-  Press Enter for default, or type new path:
-  ✓ Output: motion_extracted.mp4
-
-──────────────────────────────────────────────────────────────
-
-⏱️  TIME DELAY SETTINGS
-
-  ℹ️  Longer delay = more dramatic | Shorter delay = more subtle
-
-  Time delay in seconds [1.0]:
-  ✓ Delay: 1.0s
-
-──────────────────────────────────────────────────────────────
-
-🎬 QUALITY SETTINGS
-
-  1 → Full quality (slower, original resolution)
-  2 → 75% size (~2x faster)
-  3 → 50% size (~4x faster)
-
-  Choose quality [1]:
-  ✓ Quality: 100% (full)
-
-──────────────────────────────────────────────────────────────
-
-✂️  TRIM SETTINGS
-
-  Trim 1.0s from start/end to keep only overlapping section?
-
-  Trim edges [Y/n]:
-  ✓ Trim: Yes
-
-══════════════════════════════════════════════════════════════
-
-📋 PROCESSING SUMMARY
-
-┌────────────────────────────────────────────────────────────┐
-│  Input:     dance.mp4                                      │
-│  Output:    motion_extracted.mp4                           │
-│  Delay:     1.0s                                           │
-│  Quality:   100%                                           │
-│  Trim:      Yes                                            │
-│  Opacity:   50%                                            │
-└────────────────────────────────────────────────────────────┘
-
-══════════════════════════════════════════════════════════════
-
-🚀 Start processing? [Y/n]:
-
-⚙️  Processing...
-
-📂 Loading video: dance.mp4
-🎨 Creating inverted copy...
-🔄 Inverting colors...
-💧 Setting opacity to 50%
-⏰ Applying time delay of 1.0 seconds...
-🎬 Compositing videos...
-✂️  Trimming 1.0s from start and end...
-✓ Output duration: 120.00 seconds
-
-──────────────────────────────────────────────────────────────
-
-💾 Writing output to: motion_extracted.mp4
-⏳ This may take a while for long videos...
-
-🚀 Using hardware acceleration (VideoToolbox)...
-MoviePy - Building video motion_extracted.mp4...
-[Progress bars appear here]
-
-══════════════════════════════════════════════════════════════
-
-✅ PROCESSING COMPLETE!
-
-📁 Output saved: motion_extracted.mp4
-📍 Location: /Users/me/Videos
-
-══════════════════════════════════════════════════════════════
+```bash
+pip install imageio-ffmpeg
 ```
 
-### Example Session (Custom Settings)
+To install it as a command (`motion_extraction` on your PATH):
 
-When you want to customize settings, just type your values instead of pressing Enter:
-
-```
-⏱️  TIME DELAY SETTINGS
-
-  ℹ️  Longer delay = more dramatic | Shorter delay = more subtle
-
-  Time delay in seconds [1.0]: 2.5
-  ✓ Delay: 2.5s
-
-──────────────────────────────────────────────────────────────
-
-🎬 QUALITY SETTINGS
-
-  1 → Full quality (slower, original resolution)
-  2 → 75% size (~2x faster)
-  3 → 50% size (~4x faster)
-
-  Choose quality [1]: 3
-  ✓ Quality: 50% (much faster)
-
-──────────────────────────────────────────────────────────────
-
-✂️  TRIM SETTINGS
-
-  Trim 2.5s from start/end to keep only overlapping section?
-
-  Trim edges [Y/n]: n
-  ✓ Trim: No
+```bash
+pipx install .
 ```
 
-The interface responds with visual checkmarks to confirm your choices!
+The script also runs directly as `python3 motion_extraction.py`.
 
-## What It Does
+## Quick start
 
-The script creates a unique motion visualization effect through these steps:
+```bash
+motion_extraction dance.mp4
+```
 
-1. **Loads** your input video
-2. **Creates** a duplicate copy
-3. **Inverts** colors on the copy (negative effect)
-4. **Sets** the copy to 50% opacity (semi-transparent)
-5. **Delays** the copy by your specified time offset
-6. **Overlays** the delayed copy on top of the original
-7. **Renders** the final composite video
+This writes `dance_motion.mp4` next to the input: 1 s delay, Posy's look, the same frame rate, near-lossless H.264 (CRF 18), audio kept.
 
-### Result
+```bash
+motion_extraction dance.mp4 --preview
+```
 
-This creates a "ghost" or "motion trail" effect where you see an inverted, semi-transparent version of the video slightly behind the current action, effectively visualizing motion and change over time.
+A 5-second, 960-pixel-wide clip, to judge the delay before rendering everything.
 
-## Parameters
+```bash
+motion_extraction dance.mp4 --delays 0.2s,0.4s,0.6s
+```
 
-**Default values shown in brackets [like this] - just press Enter to use them!**
+Chromatic trails.
 
-### Time Delay
-How many seconds the inverted overlay lags behind the original video.
+```bash
+motion_extraction street.mp4 --fixed 0 --mode abs --contrast 2
+```
 
-**Key concept**:
-- **Longer delay** = More highlight of change (dramatic effect)
-- **Shorter delay** = More responsive (subtle effect)
+Everything that changed since the first frame, bright on black.
 
-| Value | Effect |
-|-------|--------|
-| 0.1-0.5 | Subtle motion blur/trail - very responsive |
-| **1.0** | **Standard motion visualization (default)** |
-| 1.5-2.5 | Pronounced ghosting effect - highlights changes |
-| 3.0+ | Dramatic long-exposure-like effect - major changes visible |
+```bash
+motion_extraction ~/timelapse/ --delay 1h --fps 12
+```
 
-**Tip**: Start with 1.0 (default) and adjust based on your video's pace. Fast-moving content works well with shorter delays, while slower content benefits from longer delays.
+Each photo of a timelapse against the one taken an hour earlier.
 
-### Quality (Resolution)
-Controls output resolution for speed vs quality tradeoff.
+```bash
+motion_extraction mit:E:2026-10-13 --from 12:00 --to 13:00 --delay 1y
+```
 
-| Option | Resolution | Speed | Use Case |
-|--------|-----------|-------|----------|
-| **1** | **100% (original)** | **Slowest** | **Final output, archival (default)** |
-| 2 | 75% | ~2x faster | Good balance for HD content |
-| 3 | 50% | ~4x faster | Quick previews, testing |
+The MIT Sailing Pavilion east camera, each minute of that hour against the same minute a year before.
 
-**Note**: Processing time is roughly proportional to pixel count. A 1080p video at 50% size processes at 540p (1/4 the pixels = ~4x faster).
+## Choosing a delay
 
-**Tip**: For first-time users, just press Enter to use option 1. For faster testing, try option 3.
+Delays take a number and a unit:
 
-### Opacity
-Fixed at **0.5 (50%)** for optimal motion visualization. This value provides the best balance between seeing the original video and the motion trail effect.
+| Unit | Meaning |
+| --- | --- |
+| `f` | frames or photos |
+| `ms`, `s` | milliseconds, seconds |
+| `m` | minutes |
+| `h` | hours |
+| `d` | days |
+| `w` | weeks |
+| `y` | years (calendar) |
 
-### Trim Edges
-Controls whether to trim the start and end of the output video by the time delay amount.
+A bare number means seconds.
 
-**Default: Yes (trim enabled)**
+| Delay | Shows |
+| --- | --- |
+| 1-3 frames | edges of anything moving; a fine outline effect |
+| 0.2-1 s | people, vehicles, animals; classic trails |
+| several seconds | slow movement: clouds, tides, crowds drifting |
+| 1 photo of a timelapse | what happened between two shots |
+| 1 hour | shadows turning, clouds, a place filling and emptying |
+| 1 day, same clock time | the weather, and what was moved overnight |
+| 1 year, same date and time | the season |
 
-| Setting | Output Duration | Description |
-|---------|----------------|-------------|
-| **Yes (default)** | Same as input | Trims delay time from start and end, keeping only the section where both videos overlap |
-| No | Input + delay time | Keeps full video including sections where only one layer is visible |
+Long delays only work on image sequences with timestamps (below). On a video, the output starts once the longest delay has passed, so that every frame has its reference. A 2 s delay on a 10 s clip gives 8 s of output.
 
-**Why trim?**
-- **Start**: For the first `time_delay` seconds, the overlay hasn't started yet
-- **End**: After original ends, only the delayed overlay continues for `time_delay` seconds
-- **Trimming removes these sections**, keeping only the part where both layers are active
+## Image sequences
 
-**Example**:
-- Input video: 60 seconds
-- Time delay: 1 second
-- With trim (default): Output = 60 seconds (original length)
-- Without trim: Output = 61 seconds (includes 1s intro + 1s outro of partial content)
+The input can be a directory of images, or a glob pattern in quotes (`"shots/*.jpg"`). Each image needs a time:
+- **File name**: `20261013123001`, `20261013_123001` and `2026-10-13 12.30.01` all work.
+- **EXIF**: `DateTimeOriginal` is used when the name has none.
+- **Choose explicitly**: `--time-from name|exif|mtime`.
 
-## Performance Optimizations
+If not every image has a time, images are taken in name order, and only frame delays (`1f`, `5f`) work.
 
-The script includes several speed optimizations:
+For each frame, the reference is the photo nearest to the ideal time, for example now minus one hour. It is used only if it lies within the tolerance:
+- by default, 1.5 times the usual spacing between photos, and never more than half the delay;
+- set it with `--tolerance 5m`.
 
-### Automatic Optimizations
-- **Hardware Acceleration**: Uses VideoToolbox on macOS for GPU-accelerated encoding
-- **Multi-threading**: Utilizes 8 CPU threads for parallel processing
-- **Fast Preset**: Uses x264 "ultrafast" preset to prioritize speed
-- **Bitrate Reduction**: Lower bitrate (2000k video, 128k audio) for faster encoding
-- **Frame Rate**: Outputs at 24 FPS for reduced processing time
+Frames without a reference are skipped. Use `--keep-missing` to render them anyway, with that channel left neutral. If a photo cannot be read, the next candidate is tried.
 
-### User Optimizations
-- **Resolution Scaling**: Choose option 2 (75%) or 3 (50%) for dramatically faster processing
-- **Short Test Clips**: Test settings on a 10-30 second clip before processing long videos
-- **Close Other Apps**: Free up CPU/RAM for faster processing
+`--from` and `--to` pick a time range. A clock time (`--from 12:00 --to 13:00`) applies on every day; a full date and time (`--from "2026-10-13 12:00"`) applies once. An end without seconds includes the whole minute. Images outside the range still serve as references. Output video plays at `--fps` (default 24).
 
-### Performance Expectations
+### Alignment and exposure
 
-For a **1080p, 60 FPS, 10-minute video**:
-- Full quality (100%): ~20-40 minutes
-- 75% size: ~10-20 minutes
-- 50% size: ~5-10 minutes
+Over long delays two things are not motion:
+- **Exposure.** The camera adjusts it and clouds change the light. `--normalize` scales the reference so each colour channel has the photo's mean brightness.
+- **Drift.** A camera nudged by wind or maintenance moves the whole picture. `--align` finds the integer shift that best lines up the edges (up to about 1% of the width) and applies it.
 
-*Actual times vary based on CPU, GPU, and video complexity.*
+Both default to on for image sequences and off for video. A short video delay rarely needs them, and alignment costs time on every frame. Turn them on or off with `on`/`off`.
+
+Alignment only corrects a shift. A camera that was re-aimed or zoomed between the two moments cannot be lined up, and the result looks like a double exposure. That is real information about the camera, not a bug.
+
+### The MIT Sailing Pavilion cameras
+
+`mit:CAMERA:YYYY-MM-DD` reads MIT's public camera archive at sailing.mit.edu:
+- **Cameras**: four views of the Charles River, `E`, `SE`, `SW` and `W`.
+- **Coverage**: about one photo a minute in daylight, since 2025-04-30.
+- **What is downloaded**: only the photos needed, including references from other days. They are cached under `~/.cache/motion_extraction/`.
+- **Camera timeouts**: some captures are timeout messages rather than photos; these are skipped.
 
 ## Output
 
-- **File Name**: `motion_extracted.mp4` (by default)
-- **Format**: MP4 with H.264 video codec and AAC audio
-- **Duration**:
-  - With trim (default): Same as original input
-  - Without trim: Original duration + time delay (e.g., 5 min video with 1s delay = 5:01 output)
-- **File Size**: Larger than original due to ultrafast encoding preset
+- **Video**: `-o out.mp4`, or `.mov` / `.mkv`. The default is `<input>_motion.mp4`. For videos, the source frame rate and audio are kept. Set quality with `--crf` (lower is better, default 18) and `--preset`.
+- **Frames**: `-o some/dir/` writes PNGs. For image sequences each file is named after its source: `IMG_0042.jpg` becomes `IMG_0042_motion.png`.
+- **Size**: `--width 1280` or `--scale 0.5`.
 
-## Supported Formats
+### For scripts and agents
 
-### Input
-- MP4, AVI, MOV, MKV, FLV, WMV
-- Any format supported by FFmpeg
+The tool never asks questions. Progress goes to stderr, at most every 0.2 s on a terminal and every 5 s otherwise. `--quiet` silences it. When a run succeeds, a JSON summary goes to stdout:
 
-### Output
-- MP4 (H.264 video, AAC audio)
+```json
+{
+ "input": "src.mp4",
+ "kind": "video",
+ "size": [640, 360],
+ "fps": "30/1",
+ "start_s": 1.0,
+ "duration_s": 2.0,
+ "frames_expected": 60,
+ "delays_frames": [30, 30, 30],
+ "output": "demo.mp4",
+ "frames_written": 60,
+ "audio": true,
+ "change": {"mean": 0.04628, "max": 0.05185, "most_change": [{"at": "2.700s", "change": 0.05185}]},
+ "mode": "signed",
+ "contrast": 0.5,
+ "delays": ["1s", "1s", "1s"],
+ "align": false,
+ "normalize": false,
+ "dry_run": false,
+ "elapsed_s": 0.29
+}
+```
 
-## Troubleshooting
+What the fields mean:
+- **`change`** is the mean absolute difference per frame (0-1). `most_change` lists the five frames that changed most. It is a cheap way to find where something happened in hours of footage.
+- **Image-sequence runs** also report the photos found, the frames skipped for lack of a reference, the tolerance used, and an example frame with its references.
 
-### FFmpeg Issues
-- **Error**: FFmpeg not found
-- **Solution**: The script should auto-install FFmpeg via `imageio_ffmpeg`. If it fails, manually install: `pip install imageio_ffmpeg`
+`--dry-run` reports the plan without decoding or rendering anything. It is useful for checking that references exist before a long MIT download.
 
-### File Not Found
-- **Error**: Video file not found
-- **Solution**: Use absolute paths (e.g., `/Users/name/video.mp4` not `~/video.mp4`). You can drag-and-drop files into terminal to auto-fill paths.
+Exit codes:
 
-### Slow Processing
-- **Issue**: Taking too long to process
-- **Solution**:
-  - Choose quality option 3 (50% size)
-  - Test on a shorter clip first
-  - Ensure other applications aren't using CPU/GPU
-  - Consider upgrading to a faster computer for very long/high-res videos
+| Code | Meaning |
+| --- | --- |
+| 0 | done |
+| 1 | the run failed (a decoder or encoder error, for example) |
+| 2 | bad arguments or input (unknown delay, missing file, no references) |
+| 130 | interrupted |
 
-### Out of Memory
-- **Error**: Memory error during processing
-- **Solution**:
-  - Use quality option 3 (50% size) to reduce memory usage
-  - Close other applications
-  - Process shorter segments of the video separately
+Errors are a single line on stderr.
 
-### Hardware Acceleration Failed
-- **Message**: "Hardware acceleration failed, using software encoding..."
-- **Solution**: This is normal and the script automatically falls back to software encoding. It will be slower but still work.
+## Options
 
-### Output Quality
-- **Issue**: Output looks blocky or low quality
-- **Solution**: The "ultrafast" preset prioritizes speed over quality. For better quality, you can edit the script to use preset='medium' (but processing will be much slower).
+| Option | Default | |
+| --- | --- | --- |
+| `-o, --out` | `<input>_motion.mp4` | video file, or a directory for PNG frames |
+| `--delay` | `1s` video, `1f` images | reference delay |
+| `--delays R,G,B` | | one delay per channel (chromatic) |
+| `--fixed WHEN` | | fixed reference: frame (`0`, `12f`), video time (`2.5s`), or image time (`12:00`, `2026-10-13 12:00`) |
+| `--mode` | `signed` | `signed` (grey = unchanged) or `abs` (change on black) |
+| `--contrast` | 0.5 signed, 3 abs | gain on the difference |
+| `--align`, `--normalize` | `auto` | shift alignment and exposure matching (`auto` = on for images, off for video) |
+| `--start`, `--duration` | | video: where to start and how much to render |
+| `--no-audio` | | video: drop the soundtrack |
+| `--from`, `--to` | | images: time range |
+| `--time-from` | `auto` | images: `name`, `exif` or `mtime` |
+| `--tolerance` | 1.5 x spacing | images: how far a reference may be from its ideal time |
+| `--fps` | 24 | images: output frame rate |
+| `--keep-missing` | | images: render frames whose reference is missing |
+| `--width`, `--scale` | | output size |
+| `--crf`, `--preset` | 18, `medium` | H.264 quality and speed |
+| `--preview` | | 5 s of video or 24 images, at most 960 px wide |
+| `--dry-run` | | print the plan as JSON, render nothing |
+| `-q, --quiet` | | no progress output |
 
-## Tips & Tricks
+## How it is built
 
-- **Super Quick**: Just enter video path and press Enter 5 times - uses optimal defaults!
-- **Test First**: Always test with a short clip (10-30 seconds) before processing a full video
-- **Trimming (Default)**: Keeps output same length as input by removing partial sections at start/end
-- **No Trim Option**: Type 'n' at trim prompt to keep full video including intro/outro effects
-- **Experiment with Delay**: Different time delays create different artistic effects
-- **Fast Motion Content**: Use shorter delays (0.2-0.5s) for fast-paced action
-- **Slow Motion Content**: Use longer delays (2.0-5.0s) for dramatic visualization
-- **Multiple Passes**: Process the output video again for a compound effect
-- **Drag & Drop**: Drag video files into terminal to auto-fill the path
+- **Decoding**: ffmpeg decodes frames and pipes them to numpy. Each delay has its own decoder, seeked to its offset and read in step with the main one. Memory therefore does not grow with the delay: a 10-minute delay on a 4K video needs no more memory than a one-frame delay (the price is one extra decoder per distinct delay).
+- **Arithmetic**: one function, `extract()`, does the arithmetic for every mode.
+- **Encoding**: ffmpeg encodes the result.
+- **Frame accuracy**: on a 30 fps test clip, every output frame matched `128 + 0.5 * (frame[n+30] - frame[n])` to within rounding.
 
-## Requirements
+## Changes from version 1
 
-Dependencies listed in `requirements.txt`:
-- `moviepy==2.2.1` - Video editing library
-- `imageio_ffmpeg>=0.6.0` - FFmpeg wrapper
-- `numpy>=1.25.0` - Numerical processing
-- `pillow>=9.2.0` - Image processing
+Version 1 (2025) was an interactive script built on MoviePy. It asked its settings one at a time, and always encoded at 24 fps, 2 Mbit/s with the `ultrafast` preset. Its four modes map onto the new flags as follows:
 
-## License
+| Version 1 | Now |
+| --- | --- |
+| Standard motion, delay 1.0 | `--delay 1s` (default) |
+| Chromatic motion, 0.5/1.0/1.5 s | `--delays 0.5s,1s,1.5s` |
+| Fixed frame comparison, reference at T | `--fixed Ts` |
+| Frame difference, amplified 3x | `--mode abs` (contrast 3 is the default for abs) |
+| Quality 75% / 50% | `--scale 0.75` / `--scale 0.5` |
+| Trim edges | always: the output starts once every reference exists |
 
-Free to use and modify for personal and commercial projects.
+Output now keeps the source frame rate and quality, and MoviePy is no longer needed.
 
 ## Credits
 
-**Original Technique:**
-- Motion extraction technique created by **Michiel de Boer (Posy)**
-- YouTube: [Posy's Channel](https://www.youtube.com/@PosyMusic)
-- Tutorial: [Motion Extraction](https://www.youtube.com/watch?v=NSS6yAMZF78)
-- Featured on: [Colossal](https://www.thisiscolossal.com/2024/01/motion-extraction/)
+- **The technique**: Michiel de Boer (Posy), [Motion Extraction](https://www.youtube.com/watch?v=NSS6yAMZF78) (2024); featured on [Colossal](https://www.thisiscolossal.com/2024/01/motion-extraction/).
+- **Related**:
+  - Martino Trapanotto, [Posy Motion Extraction, part 1](https://martinoshelf.neocities.org/posy-motion-part1), compares OpenCV and ffmpeg (`tblend`, `tmix`) implementations.
+  - chigozienri, [cog-posy-motion-extraction](https://github.com/chigozienri/cog-posy-motion-extraction), packages the effect for Replicate.
 
-**This Project:**
-- Automates Posy's motion extraction technique with a Python CLI tool
-- Makes the technique easily accessible with a simple command-line interface
-- Offers four modes: Standard Motion, Chromatic Motion (RGB separation), Fixed Frame Comparison, and Frame Difference (analytical)
-- User-friendly interactive prompts with quality options and smart edge trimming
+## License
 
-**Related Projects:**
-- [cog-posy-motion-extraction](https://github.com/chigozienri/cog-posy-motion-extraction) by chigozienri - Cog wrapper for Replicate API deployment
-  - Uses FFmpeg bash scripts for frame-level processing
-  - Offers frame-based offsets and advanced color delay modes
-  - Designed for API/cloud deployment on Replicate
-
-**Built with:**
-- [MoviePy](https://zulko.github.io/moviepy/) - Python video editing library
-- [FFmpeg](https://ffmpeg.org/) - Multimedia processing framework
+MIT, see [LICENSE](LICENSE).

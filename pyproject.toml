@@ -1,0 +1,26 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "motion-extraction"
+version = "2.0.0"
+description = "Posy-style motion extraction for videos and timestamped image sequences"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Yuxiang Cheng" }]
+requires-python = ">=3.9"
+dependencies = [
+  "numpy>=1.21",
+  "pillow>=9.1",
+  "tzdata; platform_system == 'Windows'",  # zoneinfo data for the MIT camera clock
+]
+
+[project.optional-dependencies]
+ffmpeg = ["imageio-ffmpeg>=0.4"]  # a bundled ffmpeg binary, if none is installed
+
+[project.scripts]
+motion_extraction = "motion_extraction:main"
+
+[tool.setuptools]
+py-modules = ["motion_extraction"]
